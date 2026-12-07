@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reprobench"
+version = "0.1.0"
+description = "Run controlled comparisons between two registered C implementations."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[project.scripts]
+reprobench = "reprobench:main"
+
+[tool.setuptools]
+py-modules = ["reprobench", "reprobench_report", "reprobench_proposals", "reprobench_models", "reprobench_workflow", "reprobench_github"]
+include-package-data = false

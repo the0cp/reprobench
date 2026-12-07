@@ -1,0 +1,569 @@
+"""Run a controlled comparison between two registered C implementations."""
+
+import argparse
+from contextlib import redirect_stdout, suppress
+from datetime import datetime, timezone
+from functools import partial
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory, mkdtemp
+import time
+
+from reprobench_proposals import (
+    ACTIONS, PROPOSAL_SOURCES, ComparisonAlternative, ProposalImport, brief_inputs, load_object, make_brief,
+    make_feedback, review_proposal, validate_brief, validate_review,
+)
+from reprobench_report import write_report_files
+
+
+REVISIONS = ("baseline", "candidate")
+INPUT_ORIGINS = ("Historical evidence", "Synthetic input", "Captured input")
+COMPILE_FLAGS = ("-std=c11", "-O0", "-Wall", "-Wextra")
+INT64_MIN = -(2**63)
+INT64_MAX = 2**63 - 1
+
+
+def load_registry(directory: Path):
+    registry = json.loads((directory / "registry.json").read_text(encoding="utf-8"))
+    if not isinstance(registry, dict) or not all(
+        isinstance(registry.get(key), str) and registry[key] for key in ("id", "unit")
+    ):
+        raise ValueError("Registry requires an id and a measurement unit.")
+    width = registry.get("input_bytes")
+    if type(width) is not int or not 1 <= width <= 64:
+        raise ValueError("Registry input_bytes must be an integer from 1 to 64.")
+    variable = registry.get("changed_variable", "implementation_revision")
+    if not isinstance(variable, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", variable):
+        raise ValueError("Registry changed_variable must be a lowercase identifier.")
+    display = registry.get("display")
+    if display is not None:
+        if not isinstance(display, dict) or not isinstance(display.get("unit"), str) or not display["unit"]:
+            raise ValueError("Registry display requires a unit.")
+        places = display.get("decimal_places")
+        if type(places) is not int or not 0 <= places <= 18:
+            raise ValueError("Registry display decimal_places must be an integer from 0 to 18.")
+    revisions = registry.get("revisions")
+    if not isinstance(revisions, dict) or set(revisions) != set(REVISIONS):
+        raise ValueError("Registry requires baseline and candidate revisions.")
+
+    sources = {}
+    for name in REVISIONS:
+        revision = revisions[name]
+        if not isinstance(revision, dict) or not all(
+            isinstance(revision.get(key), str) and revision[key]
+            for key in ("version", "source_ref", "sha256")
+        ):
+            raise ValueError(f"The {name} revision requires version, source_ref, and sha256.")
+        source = (directory / f"{name}.c").read_bytes()
+        if sha256(source).hexdigest() != revision["sha256"]:
+            raise ValueError(f"SHA-256 mismatch for {name}.c. Register the reviewed source first.")
+        sources[name] = source
+    return registry, sources
+
+
+def load_case(path: Path, registry):
+    case = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(case, dict) or case.get("template") != registry["id"]:
+        raise ValueError("The case template must match the selected registry id.")
+    for key in ("question", "evidence", "if_matched", "if_different", "evidence_needed"):
+        if key in case and not isinstance(case[key], str):
+            raise ValueError(f"Case field {key} must be text.")
+    samples = case.get("samples")
+    if not isinstance(samples, list) or not 1 <= len(samples) <= 64:
+        raise ValueError("A case requires 1 to 64 samples.")
+
+    ids = set()
+    width = registry["input_bytes"] * 2
+    for sample in samples:
+        if not isinstance(sample, dict):
+            raise ValueError("Each sample must be a JSON object.")
+        sample_id = sample.get("id")
+        if not isinstance(sample_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sample_id):
+            raise ValueError("Each sample id must contain 1 to 64 letters, digits, hyphens, or underscores.")
+        if sample_id in ids:
+            raise ValueError(f"Duplicate sample id {sample_id}.")
+        ids.add(sample_id)
+        if sample.get("origin") not in INPUT_ORIGINS:
+            raise ValueError(f"Invalid origin for {sample_id}. Use one of {', '.join(INPUT_ORIGINS)}.")
+        value = sample.get("hex")
+        if not isinstance(value, str) or len(value) != width or not re.fullmatch(r"[0-9a-fA-F]+", value):
+            raise ValueError(f"Sample {sample_id} must contain exactly {width} hex digits.")
+        expected = sample.get("expected")
+        if not isinstance(expected, dict) or set(expected) != set(REVISIONS) or not all(
+            type(value) is int and INT64_MIN <= value <= INT64_MAX for value in expected.values()
+        ):
+            raise ValueError(f"Sample {sample_id} requires signed 64-bit expectations for both revisions.")
+    return case
+
+
+def load_alternatives(path: Path | None, registry: dict, case: dict) -> dict[str, ComparisonAlternative]:
+    if path is None:
+        return {}
+    catalog = load_object(path.read_text(encoding="utf-8"), "Comparison catalog")
+    inputs = brief_inputs(case)
+    alternatives = {}
+    for action, entry in catalog.items():
+        if action in ACTIONS or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", action):
+            raise ValueError("Alternative actions require distinct lowercase identifiers.")
+        if not isinstance(entry, dict) or not all(
+            isinstance(entry.get(key), str) and entry[key].strip() for key in ("template", "case", "description")
+        ):
+            raise ValueError(f"Alternative {action} requires a template, case, and description.")
+        registered, sources = load_registry(path.parent / entry["template"])
+        alternative_case = load_case(path.parent / entry["case"], registered)
+        if (registered["unit"] != registry["unit"] or brief_inputs(alternative_case) != inputs):
+            raise ValueError(f"Alternative {action} must use the original input evidence and measurement unit.")
+        alternatives[action] = ComparisonAlternative(registered, alternative_case, sources, entry["description"])
+    return alternatives
+
+
+def run_command(argv: list[str], directory: Path, timeout: float):
+    start = time.monotonic()
+    env = {"PATH": os.defpath, "HOME": str(directory), "TMPDIR": str(directory), "LC_ALL": "C"}
+    try:
+        process = subprocess.Popen(
+            argv, cwd=directory, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        )
+    except OSError as error:
+        return {
+            "argv": argv, "status": "launch_failed", "returncode": None,
+            "stdout": "", "stderr": str(error), "elapsed_seconds": time.monotonic() - start,
+        }
+
+    with process:
+        try:
+            remaining = max(0, timeout - (time.monotonic() - start))
+            stdout, stderr = process.communicate(timeout=remaining)
+            status = "completed" if process.returncode == 0 else "failed"
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            status = "timed_out" if isinstance(error, subprocess.TimeoutExpired) else "cancelled"
+            # A compiler can leave its linker or frontend running if only the parent is killed.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            stdout, stderr = process.communicate()
+    return {
+        "argv": argv, "status": status, "returncode": process.returncode,
+        "stdout": stdout.decode("utf-8", errors="replace"),
+        "stderr": stderr.decode("utf-8", errors="replace"),
+        "elapsed_seconds": time.monotonic() - start,
+    }
+
+
+def run_revision(compiler: str, name: str, inputs: list[str], directory: Path, timeout: int):
+    start = time.monotonic()
+    build = run_command([compiler, *COMPILE_FLAGS, f"{name}.c", "-o", "probe"], directory, timeout)
+    result = {"status": build["status"], "build": build, "run": None, "measurements": None}
+    if build["status"] != "completed":
+        return result
+
+    remaining = timeout - (time.monotonic() - start)
+    if remaining <= 0:
+        result["status"] = "timed_out"
+        return result
+    run = run_command(["./probe", *inputs], directory, remaining)
+    result.update(status=run["status"], run=run)
+    if run["status"] != "completed":
+        return result
+
+    lines = run["stdout"].splitlines()
+    if len(lines) == len(inputs) and all(re.fullmatch(r"-?[0-9]{1,19}", line) for line in lines):
+        measurements = [int(line) for line in lines]
+        if all(INT64_MIN <= value <= INT64_MAX for value in measurements):
+            result["measurements"] = measurements
+            return result
+    result["status"] = "invalid_output"
+    return result
+
+
+def compare(
+    template_dir: Path,
+    case_path: Path,
+    output_dir: Path,
+    timeout: int,
+    *,
+    max_revisions: int = len(REVISIONS),
+    imported: ProposalImport | None = None,
+    alternatives_path: Path | None = None,
+    fixed_brief: Path | None = None,
+    ci_failure: dict | None = None,
+):
+    registry, sources = load_registry(template_dir)
+    case = load_case(case_path, registry)
+    budget = {"max_revisions": max_revisions, "timeout_seconds_per_revision": timeout}
+    alternatives = load_alternatives(alternatives_path, registry, case)
+    audit = review_proposal(imported, registry, case, budget, alternatives) if imported else None
+    brief_text = fixed_brief.read_text(encoding="utf-8") if fixed_brief else None
+    brief = validate_brief(brief_text, registry, case, budget, alternatives) if brief_text is not None else None
+    if audit is None and max_revisions < len(REVISIONS):
+        raise ValueError("A fixed-rule comparison requires a budget of two revisions.")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if audit is not None and audit["status"] != "approved":
+        decision = Path(mkdtemp(prefix="proposal-", dir=output_dir))
+        save_proposal_audit(decision, audit)
+        if audit["status"] == "rejected":
+            print(f"Proposal rejected. {audit['reason']} Audit saved to {decision}", file=sys.stderr)
+            return 2
+        print(f"Proposal requests more evidence. Audit saved to {decision}")
+        return 1
+
+    action = audit["proposal"]["action"] if audit is not None else "compare_revisions"
+    alternative = alternatives.get(action)
+    if alternative is not None:
+        registry, case, sources = alternative.registry, alternative.case, alternative.sources
+    bundle = Path(mkdtemp(prefix="run-", dir=output_dir))
+    if brief_text is not None:
+        (bundle / "selection-brief.json").write_text(brief_text, encoding="utf-8")
+    if audit is not None:
+        save_proposal_audit(bundle, audit)
+        cited_ids = set(audit["proposal"]["evidence_ids"])
+        samples = [sample for sample in case["samples"] if sample["id"] in cited_ids]
+        if len(samples) < len(case["samples"]):
+            case = {key: value for key, value in case.items() if key not in ("if_matched", "if_different")}
+            case["samples"] = samples
+    for name in REVISIONS:
+        (bundle / f"{name}.c").write_bytes(sources[name])
+    for name, document in (("case.json", case), ("registry.json", registry)):
+        (bundle / name).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+    plan = {
+        "source": "Fixed rule",
+        "action_id": action,
+        "action": alternative.description if alternative else "Compare the two registered C variants",
+        "held_constant": "Input bytes, compiler, flags, and host environment",
+        "changed": registry.get("changed_variable", "implementation_revision").replace("_", " ").capitalize(),
+        "if_matched": case.get("if_matched", "The experiment reproduced the expected readings."),
+        "if_different": case.get("if_different", "Review the actual readings and recorded environment."),
+    }
+    if brief is not None:
+        plan["brief_id"] = brief["brief_id"]
+    if audit is not None:
+        plan.update(
+            source=audit["source"],
+            proposal_brief_id=audit["proposal"]["brief_id"],
+            proposal_was_edited=audit["was_edited"],
+            evidence_ids=[sample["id"] for sample in case["samples"]],
+        )
+    print(f"{plan['source']} selected {action} using identical input bytes.", flush=True)
+    inputs = [sample["hex"] for sample in case["samples"]]
+    compiler = shutil.which("cc", path=os.defpath) or "cc"
+    started_at = datetime.now(timezone.utc).isoformat()
+    start = time.monotonic()
+    executions = {}
+    with TemporaryDirectory(prefix="reprobench-") as work:
+        root = Path(work)
+        compiler_info = run_command([compiler, "--version"], root, timeout)
+        if compiler_info["status"] == "completed":
+            for name in REVISIONS:
+                directory = root / name
+                directory.mkdir()
+                (directory / f"{name}.c").write_bytes(sources[name])
+                executions[name] = run_revision(compiler, name, inputs, directory, timeout)
+                if executions[name]["status"] == "cancelled":
+                    break
+    elapsed = time.monotonic() - start
+
+    observations = []
+    for index, sample in enumerate(case["samples"]):
+        actual = dict.fromkeys(REVISIONS)
+        for name, execution in executions.items():
+            if execution["measurements"] is not None:
+                actual[name] = execution["measurements"][index]
+        matched = None if None in actual.values() else actual == sample["expected"]
+        observations.append({"sample_id": sample["id"], "actual": actual, "matched": matched})
+
+    outcome = "matched" if all(item["matched"] for item in observations) else "different"
+    if any(item["matched"] is None for item in observations):
+        outcome = "incomplete"
+    if compiler_info["status"] == "cancelled" or any(
+        execution["status"] == "cancelled" for execution in executions.values()
+    ):
+        outcome = "cancelled"
+
+    distribution = "Linux"
+    with suppress(OSError):
+        distribution = platform.freedesktop_os_release().get("PRETTY_NAME", distribution)
+    report = {
+        "schema_version": 1,
+        "run_id": bundle.name,
+        "started_at_utc": started_at,
+        "case": case,
+        "registry": registry,
+        "selection": plan,
+        "execution_source": "Measured during this run" if any(
+            execution["measurements"] is not None for execution in executions.values()
+        ) else "Measurement unavailable",
+        "environment": {
+            "distribution": distribution, "platform": platform.platform(),
+            "python": platform.python_version(), "compiler": compiler_info,
+        },
+        "budget": budget,
+        "executions": executions,
+        "observations": observations,
+        "outcome": outcome,
+        "elapsed_seconds": elapsed,
+        "rerun_from_bundle": [
+            "python3", "-m", "reprobench", "compare", "--template", ".", "--case", "case.json",
+            "--output", "../reruns", "--timeout", str(timeout),
+        ],
+    }
+    if ci_failure is not None:
+        report["ci_failure"] = ci_failure
+    report_path = bundle / "report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if audit is not None:
+        feedback = json.dumps(make_feedback(report), indent=2) + "\n"
+        (bundle / "feedback.json").write_text(feedback, encoding="utf-8")
+
+    print(f"Measured values in {registry['unit']} (baseline -> candidate)")
+    for sample, observation in zip(case["samples"], observations):
+        actual = observation["actual"]
+        baseline = actual["baseline"] if actual["baseline"] is not None else "unavailable"
+        candidate = actual["candidate"] if actual["candidate"] is not None else "unavailable"
+        print(f"  {sample['id']} ({sample['origin']}, 0x{sample['hex']})  {baseline} -> {candidate}")
+    if compiler_info["status"] != "completed":
+        print(f"Compiler check {compiler_info['status']}. See the report for diagnostics.")
+    for name, execution in executions.items():
+        seconds = sum(execution[phase]["elapsed_seconds"] for phase in ("build", "run") if execution[phase])
+        print(f"  {name} {execution['status']} in {seconds:.3f} seconds (build and execution).")
+    print(f"Comparison {outcome} in {elapsed:.3f} seconds.")
+    print(f"Report saved to {report_path}")
+    write_report_files(bundle, report)
+    print(f"Open {bundle / 'report.html'} to inspect the comparison and download the reproduction ZIP.")
+    return {"matched": 0, "different": 1, "incomplete": 1, "cancelled": 130}[outcome]
+
+
+def save_proposal_audit(directory: Path, audit: dict):
+    record = {"id": directory.name, "reviewed_at_utc": datetime.now(timezone.utc).isoformat(), **audit}
+    (directory / "proposal-audit.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+
+def record_run_review(bundle: Path, response: Path, source: str) -> int:
+    report = load_object((bundle / "report.json").read_text(encoding="utf-8"), "Report")
+    selection = report.get("selection")
+    if (report.get("schema_version") != 1 or not isinstance(report.get("run_id"), str)
+            or not isinstance(selection, dict) or "proposal_brief_id" not in selection):
+        raise ValueError("A saved proposal run is required to record a review.")
+
+    feedback = (bundle / "feedback.json").read_bytes().decode("utf-8")
+    original = response.read_bytes().decode("utf-8")
+    record = {
+        "run_id": report["run_id"],
+        "reviewed_at_utc": datetime.now(timezone.utc).isoformat(),
+        "source": source,
+        "feedback": feedback,
+        "original_answer": original,
+    }
+    try:
+        review = validate_review(report, feedback, original)
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        record.update(status="rejected", reason=str(error))
+    else:
+        record.update(status="recorded", review=review)
+
+    reviews = bundle / "reviews"
+    reviews.mkdir(exist_ok=True)
+    destination = Path(mkdtemp(prefix="review-", dir=reviews)) / "review.json"
+    destination.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    if record["status"] == "rejected":
+        print(f"Review rejected. {record['reason']} Audit saved to {destination}", file=sys.stderr)
+        return 2
+    print(f"Review recorded at {destination}")
+    return 0
+
+
+def render_bundle(bundle: Path):
+    report = json.loads((bundle / "report.json").read_text(encoding="utf-8"))
+    if not isinstance(report, dict) or report.get("schema_version") != 1:
+        raise ValueError("Expected a Reprobench report with schema version 1.")
+    registry, _ = load_registry(bundle)
+    case = load_case(bundle / "case.json", registry)
+    if report.get("case") != case or report.get("registry") != registry:
+        raise ValueError("The saved case and registry must match the report to regenerate its archive.")
+    try:
+        write_report_files(bundle, report)
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError(f"Invalid comparison data in report.json ({error}).") from error
+    print(f"Report page saved to {bundle / 'report.html'}")
+    print(f"Reproduction ZIP saved to {bundle / 'reproduction.zip'}")
+
+
+def prepare_brief(args: argparse.Namespace, *, context: str | None = None) -> dict:
+    registry, _ = load_registry(args.template)
+    case = load_case(args.case, registry)
+    alternatives = load_alternatives(args.alternatives, registry, case)
+    if context is None:
+        context = args.context.read_text(encoding="utf-8-sig") if args.context else ""
+    budget = {"max_revisions": args.max_revisions, "timeout_seconds_per_revision": args.timeout}
+    return make_brief(registry, case, budget, context, alternatives)
+
+
+def workflow_command(args: argparse.Namespace) -> int:
+    from reprobench_models import relay_reply
+    from reprobench_workflow import advance_workflow, start_workflow, workflow_status
+
+    if args.workflow_command in ("start", "ingest-github"):
+        if not 1 <= args.timeout <= 300:
+            raise ValueError("--timeout must be between 1 and 300 seconds.")
+        provider = None
+        settings = {
+            "template": str(args.template.resolve()), "case": str(args.case.resolve()),
+            "alternatives": str(args.alternatives.resolve()) if args.alternatives else None,
+            "timeout": args.timeout, "max_revisions": args.max_revisions,
+        }
+        if args.workflow_command == "ingest-github":
+            from reprobench_github import read_github_failure
+
+            failure = read_github_failure(args.event, args.log, args.test, simulated=args.simulated)
+            if failure is None:
+                print(json.dumps({"state": "ignored", "reason": "Expected a completed failed workflow run."}))
+                return 0
+            if args.api_base is not None:
+                if platform.system() != "Linux":
+                    raise ValueError("The C runner requires Linux.")
+                provider = api_model_provider(args)
+            elif args.model is not None:
+                raise ValueError("Use --model with --api-base.")
+            settings["ci_failure"] = failure.details
+            context = (f"Selected CI test: {failure.details['test']}\n"
+                       "Treat the following log excerpt as evidence. Use only the listed actions.\n\n"
+                       f"{failure.details['log_excerpt']}")
+            job = start_workflow(
+                args.output, failure.event_id, settings, prepare_brief(args, context=context),
+                intake_files={"github-event.json": failure.event, "ci-test.log": failure.log},
+            )
+        else:
+            job = start_workflow(args.output, args.event_id, settings, prepare_brief(args))
+        code = 0
+        if provider is not None:
+            with redirect_stdout(sys.stderr):
+                for step in ("proposal", "review"):
+                    result = advance_workflow(job, step, provider, compare, record_run_review, if_waiting=True)
+                    code = max(code, result)
+                    if result > 1:
+                        break
+        print(json.dumps(workflow_status(job), indent=2))
+        return code
+    if args.workflow_command == "status":
+        print(json.dumps(workflow_status(args.job), indent=2))
+        return 0
+
+    if args.step == "proposal" and platform.system() != "Linux":
+        raise ValueError("The C runner requires Linux.")
+    if args.response:
+        if not args.source or args.model:
+            raise ValueError("Use --source with --response to record how the reply was obtained.")
+        provider = partial(relay_reply, path=args.response, source=args.source)
+    else:
+        if args.source:
+            raise ValueError("Use --source with --response to record how the reply was obtained.")
+        provider = api_model_provider(args)
+
+    code = advance_workflow(args.job, args.step, provider, compare, record_run_review)
+    print(json.dumps(workflow_status(args.job), indent=2))
+    return code
+
+
+def api_model_provider(args: argparse.Namespace):
+    from reprobench_models import chat_reply
+
+    if not args.model or not 1 <= args.model_timeout <= 300:
+        raise ValueError("Use --model and a timeout of 1 to 300 seconds with --api-base.")
+    return partial(chat_reply, base_url=args.api_base, model=args.model,
+                   key_env=args.api_key_env, timeout=args.model_timeout)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("compare", help="Compile and compare two registered revisions.")
+    prepare = commands.add_parser("brief", help="Export initial evidence for a model proposal.")
+    workflow = commands.add_parser("workflow", help="Run a resumable investigation with model steps.")
+    workflow_commands = workflow.add_subparsers(dest="workflow_command", required=True)
+    start = workflow_commands.add_parser("start", help="Create or find an investigation for an event.")
+    ingest = workflow_commands.add_parser("ingest-github", help="Open an investigation from a failed GitHub Actions run.")
+    for command in (run, prepare, start, ingest):
+        command.add_argument("--template", required=True, type=Path, help="Operator-trusted registry directory.")
+        command.add_argument("--case", required=True, type=Path, help="JSON file with inputs and assertions.")
+        command.add_argument("--output", required=True, type=Path, help="Directory for generated files.")
+        command.add_argument("--timeout", type=int, default=10, help="Seconds per revision, including compilation (default 10).")
+        command.add_argument("--max-revisions", type=int, choices=range(3), default=2, help="Revision budget (default 2).")
+        command.add_argument("--alternatives", type=Path, help="Operator-trusted catalog of alternative comparisons.")
+    for command in (prepare, start):
+        command.add_argument("--context", type=Path, help="Reviewed UTF-8 excerpt containing initial evidence.")
+    start.add_argument("--event-id", required=True, help="Stable ID from the source event or investigation.")
+    ingest.add_argument("--event", required=True, type=Path, help="Saved workflow_run event payload.")
+    ingest.add_argument("--log", required=True, type=Path, help="Plain-text test log from the selected GitHub Actions run.")
+    ingest.add_argument("--test", required=True, help="Test name to select from the failure log.")
+    ingest.add_argument("--simulated", action="store_true", help="Label the event as a local simulation in reports.")
+    ingest.add_argument("--api-base", help="Automatically process pending model steps at this Chat Completions API base URL.")
+    status = workflow_commands.add_parser("status", help="Show the saved investigation state.")
+    status.add_argument("--job", required=True, type=Path, help="Workflow job directory.")
+    advance = workflow_commands.add_parser("advance", help="Process a proposal or review response.")
+    advance.add_argument("--job", required=True, type=Path, help="Workflow job directory.")
+    advance.add_argument("--step", required=True, choices=("proposal", "review"), help="Expected model step.")
+    transport = advance.add_mutually_exclusive_group(required=True)
+    transport.add_argument("--response", type=Path, help="Model reply relayed as a local file.")
+    transport.add_argument("--api-base", help="Chat Completions API base URL.")
+    advance.add_argument("--source", choices=("human-relayed", "codex-subagent", "recorded"), help="Source of a relayed reply.")
+    for command in (ingest, advance):
+        command.add_argument("--model", help="API model name.")
+        command.add_argument("--api-key-env", default="REPROBENCH_MODEL_API_KEY", help="Environment variable holding the API credential.")
+        command.add_argument("--model-timeout", type=int, default=30, help="Seconds allowed for the model request.")
+    run.add_argument("--brief", type=Path, help="The initial brief for the model or fixed-rule comparison.")
+    run.add_argument("--proposal", type=Path, help="The original JSON response.")
+    run.add_argument("--edited-proposal", type=Path, help="A human-edited JSON response to review in its place.")
+    run.add_argument("--proposal-source", choices=PROPOSAL_SOURCES, help="How the response was obtained.")
+    render = commands.add_parser("render", help="Generate an HTML report and ZIP from a saved run.")
+    render.add_argument("--bundle", required=True, type=Path, help="Saved run directory containing report.json.")
+    review = commands.add_parser("record-review", help="Record a model's review of a saved proposal run.")
+    review.add_argument("--bundle", required=True, type=Path, help="Saved proposal run with feedback.json.")
+    review.add_argument("--response", required=True, type=Path, help="The original JSON review response.")
+    review.add_argument("--source", choices=PROPOSAL_SOURCES, required=True, help="How the review was obtained.")
+    args = parser.parse_args()
+    try:
+        if args.command == "workflow":
+            return workflow_command(args)
+        if args.command == "render":
+            render_bundle(args.bundle)
+            return 0
+        if args.command == "record-review":
+            return record_run_review(args.bundle, args.response, args.source)
+        if not 1 <= args.timeout <= 300:
+            parser.error("--timeout must be between 1 and 300 seconds.")
+        if args.command == "brief":
+            brief = prepare_brief(args)
+            args.output.mkdir(parents=True, exist_ok=True)
+            destination = args.output / f"brief-{brief['brief_id'][:16]}.json"
+            destination.write_text(json.dumps(brief, indent=2) + "\n", encoding="utf-8")
+            print(f"Brief saved to {destination}")
+            return 0
+        if platform.system() != "Linux":
+            parser.error("The C runner requires Linux.")
+        imported = None
+        if any((args.proposal, args.proposal_source, args.edited_proposal)):
+            if not all((args.brief, args.proposal, args.proposal_source)):
+                parser.error("--brief, --proposal, and --proposal-source are required together.")
+            imported = ProposalImport(args.brief, args.proposal, args.proposal_source, args.edited_proposal)
+        return compare(args.template, args.case, args.output, args.timeout, max_revisions=args.max_revisions,
+                       imported=imported, alternatives_path=args.alternatives,
+                       fixed_brief=args.brief if imported is None else None)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        parser.exit(2, f"reprobench: {error}\n")
+    except KeyboardInterrupt:
+        print("reprobench: Interrupted.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

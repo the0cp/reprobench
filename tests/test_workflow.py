@@ -1,5 +1,6 @@
 """Verify durable workflow steps with relayed JSON and a local HTTP endpoint."""
 
+from contextlib import contextmanager
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -18,6 +19,7 @@ from synthetic_case import create_case
 ROOT = Path(__file__).resolve().parents[1]
 KEY_ENV = "REPROBENCH_TEST_MODEL_KEY"
 FIXTURE_KEY = "synthetic-workflow-key"
+SYNTHETIC_FAILURE_LOG = "FAIL: test_measurement\nAssertionError: 7 != 5\n"
 
 
 class WorkflowTests(unittest.TestCase):
@@ -58,6 +60,38 @@ class WorkflowTests(unittest.TestCase):
         return self.run_cli("ingest-github", "--event", str(event), "--log", str(self.directory / "ci.log"),
                             "--test", "test_measurement", "--template", str(self.template),
                             "--case", str(self.template / "case.json"), "--output", str(self.jobs), "--simulated", *args)
+
+    @contextmanager
+    def model_endpoint(self, respond):
+        class ModelEndpoint(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                response = respond(json.loads(body["messages"][-1]["content"]))
+                if response is None:
+                    return
+                status, answer = response
+                self.send_response(status)
+                if status != 200:
+                    self.end_headers()
+                    return
+                reply = json.dumps({"choices": [{"message": {"content": json.dumps(answer)}}]}).encode()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_message(self, *_args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), ModelEndpoint) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                yield ("--api-base", f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture-model",
+                       "--api-key-env", KEY_ENV)
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_github_failure_opens_one_job_and_traces_the_measured_report(self):
         raw_log = (b"Earlier job output\r\nSetup complete\r\nRunning tests\r\n"
@@ -129,59 +163,169 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(self.jobs.exists())
 
     def test_github_automatic_api_resumes_at_the_failed_step(self):
-        (self.directory / "ci.log").write_text("FAIL: test_measurement\nAssertionError: 7 != 5\n")
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
         requests = []
 
-        class ModelEndpoint(BaseHTTPRequestHandler):
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                packet = json.loads(body["messages"][-1]["content"])
-                requests.append(packet)
-                if len(requests) == 2:
-                    self.send_response(503)
-                    self.end_headers()
-                    return
-                answer = proposal_for(packet["brief"]) if packet["step"] == "proposal" else review_for(packet["feedback"])
-                reply = json.dumps({"choices": [{"message": {"content": json.dumps(answer)}}]}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(reply)))
-                self.end_headers()
-                self.wfile.write(reply)
+        def respond(packet):
+            requests.append(packet)
+            if len(requests) == 2:
+                return 503, None
+            return 200, proposal_for(packet["brief"]) if packet["step"] == "proposal" else review_for(packet["feedback"])
 
-            def log_message(self, *_args):
-                pass
+        with self.model_endpoint(respond) as api:
+            unavailable = self.ingest_github(*api)
+            self.assertEqual(unavailable.returncode, 2, unavailable.stderr)
+            self.assertIn("HTTP 503", unavailable.stderr)
+            saved = json.loads(unavailable.stdout)
+            self.assertEqual(saved["state"], "awaiting_review")
 
-        with ThreadingHTTPServer(("127.0.0.1", 0), ModelEndpoint) as server:
-            thread = Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            api = ("--api-base", f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture-model",
-                   "--api-key-env", KEY_ENV)
-            try:
-                unavailable = self.ingest_github(*api)
-                self.assertEqual(unavailable.returncode, 2, unavailable.stderr)
-                self.assertIn("HTTP 503", unavailable.stderr)
-                saved = json.loads(unavailable.stdout)
-                self.assertEqual(saved["state"], "awaiting_review")
+            resumed = self.ingest_github(*api)
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            finished = json.loads(resumed.stdout)
+            self.assertEqual(finished["state"], "completed")
+            self.assertEqual(finished["run_bundle"], saved["run_bundle"])
 
-                resumed = self.ingest_github(*api)
-                self.assertEqual(resumed.returncode, 0, resumed.stderr)
-                finished = json.loads(resumed.stdout)
-                self.assertEqual(finished["state"], "completed")
-                self.assertEqual(finished["run_bundle"], saved["run_bundle"])
-
-                repeated = self.ingest_github(*api)
-                self.assertEqual(repeated.returncode, 0, repeated.stderr)
-                self.assertEqual(json.loads(repeated.stdout), finished)
-            finally:
-                server.shutdown()
-                thread.join()
+            repeated = self.ingest_github(*api)
+            self.assertEqual(repeated.returncode, 0, repeated.stderr)
+            self.assertEqual(json.loads(repeated.stdout), finished)
 
         self.assertEqual([request["step"] for request in requests], ["proposal", "review", "review"])
         self.assertEqual(requests[1], requests[2])
         self.assertEqual(requests[1]["feedback"]["observations"][0]["actual"], {"baseline": 7, "candidate": 5})
         job = Path(finished["job"])
         self.assertEqual(list(job.glob("attempt-*/execution/run-*")), [job / finished["run_bundle"]])
+
+    def test_github_model_recovery_retries_timeout_and_runs_the_fixed_rule_once(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        requests = []
+        retried = Event()
+
+        def respond(packet):
+            requests.append(packet)
+            if len(requests) == 1:
+                retried.wait(5)
+                return None
+            retried.set()
+            return 503, None
+
+        with self.model_endpoint(respond) as api:
+            options = (*api, "--model-timeout", "1", "--recover-model-errors")
+            recovered = self.ingest_github(*options)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            status = json.loads(recovered.stdout)
+            repeated = self.ingest_github(*options)
+            self.assertEqual(repeated.returncode, 0, repeated.stderr)
+            self.assertEqual(json.loads(repeated.stdout), status)
+
+        self.assertEqual([request["step"] for request in requests], ["proposal", "proposal"])
+        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(status["state"], "completed_without_review")
+        job = Path(status["job"])
+        bundle = job / status["run_bundle"]
+        self.assertEqual(list(job.glob("attempt-*/execution/run-*")), [bundle])
+        audit = json.loads((job / status["last_attempt"] / "attempt.json").read_text())
+        self.assertEqual([call["error"] for call in audit["model_calls"]],
+                         ["The model request timed out.", "Model endpoint returned HTTP 503."])
+        report = json.loads((bundle / "report.json").read_text())
+        self.assertEqual(report["selection"]["source"], "Fixed rule")
+        self.assertEqual(report["observations"][0]["actual"], {"baseline": 7, "candidate": 5})
+        self.assertEqual(report["model_recovery"], audit["recovery"])
+        self.assertEqual(report["model_recovery"]["model_calls"], 2)
+        html = (bundle / "report.html").read_text()
+        self.assertIn("Fixed-rule fallback", html)
+        self.assertIn("HTTP 503", html)
+        with ZipFile(bundle / "reproduction.zip") as archive:
+            self.assertEqual(json.loads(archive.read("report.json"))["model_recovery"], audit["recovery"])
+
+    def test_github_model_recovery_rejects_unknown_evidence_and_respects_revision_budget(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        requests = []
+
+        def respond(packet):
+            requests.append(packet["step"])
+            return 200, {**proposal_for(packet["brief"]), "evidence_ids": ["unknown-input"]}
+
+        with self.model_endpoint(respond) as api:
+            options = (*api, "--recover-model-errors")
+            recovered = self.ingest_github(*options)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            status = json.loads(recovered.stdout)
+            limited = self.ingest_github(*options, "--max-revisions", "1", run_attempt=2)
+            self.assertEqual(limited.returncode, 1, limited.stderr)
+            limited_status = json.loads(limited.stdout)
+
+        self.assertEqual(requests, ["proposal", "proposal"])
+        self.assertEqual(status["state"], "completed_without_review")
+        job = Path(status["job"])
+        attempt = job / status["last_attempt"]
+        (proposal_audit,) = (attempt / "execution").glob("proposal-*/proposal-audit.json")
+        self.assertIn("must cite evidence IDs", json.loads(proposal_audit.read_text())["reason"])
+        report = json.loads((job / status["run_bundle"] / "report.json").read_text())
+        self.assertEqual(report["selection"]["source"], "Fixed rule")
+        self.assertEqual(report["model_recovery"]["reason"], "The model proposal was rejected.")
+        self.assertEqual(limited_status["state"], "needs_evidence")
+        self.assertIsNone(limited_status["run_bundle"])
+        limited_attempt = Path(limited_status["job"]) / limited_status["last_attempt"]
+        audit = json.loads((limited_attempt / "attempt.json").read_text())
+        self.assertIn("revision budget", audit["recovery"]["reason"])
+
+    def test_github_model_recovery_honors_a_valid_evidence_request(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+
+        def respond(packet):
+            return 200, {
+                "brief_id": packet["brief"]["brief_id"], "action": "request_evidence", "evidence_ids": [],
+                "changed_variable": None, "reason": "Obtain the original toolchain version.", "possible_outcomes": [],
+            }
+
+        with self.model_endpoint(respond) as api:
+            result = self.ingest_github(*api, "--recover-model-errors")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        status = json.loads(result.stdout)
+        self.assertEqual(status["state"], "needs_evidence")
+        self.assertIsNone(status["run_bundle"])
+        audit = Path(status["job"]) / status["last_attempt"] / "attempt.json"
+        self.assertNotIn("recovery", json.loads(audit.read_text()))
+
+    def test_github_model_recovery_keeps_the_report_when_review_is_unavailable(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        requests = []
+
+        def respond(packet):
+            requests.append(packet)
+            if len(requests) == 1:
+                return 503, None
+            if packet["step"] == "proposal":
+                return 200, proposal_for(packet["brief"])
+            return 429, None
+
+        with self.model_endpoint(respond) as api:
+            recovered = self.ingest_github(*api, "--recover-model-errors")
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        status = json.loads(recovered.stdout)
+        self.assertEqual(status["state"], "completed_without_review")
+        self.assertEqual([request["step"] for request in requests], ["proposal", "proposal", "review"])
+        job = Path(status["job"])
+        bundle = job / status["run_bundle"]
+        self.assertEqual(list(job.glob("attempt-*/execution/run-*")), [bundle])
+        report = json.loads((bundle / "report.json").read_text())
+        self.assertEqual(report["selection"]["source"], "Chat Completions API proposal")
+        self.assertEqual(report["model_recovery"]["action"], "review_unavailable")
+        self.assertEqual(report["model_recovery"]["model_calls"], 1)
+        self.assertEqual(report["observations"], requests[-1]["feedback"]["observations"])
+        self.assertIn("Model review unavailable", (bundle / "report.html").read_text())
+
+    def test_github_model_recovery_leaves_local_configuration_errors_pending(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        self.env.pop(KEY_ENV)
+        result = self.ingest_github("--api-base", "http://127.0.0.1:1/v1", "--model", "fixture-model",
+                                    "--api-key-env", KEY_ENV, "--recover-model-errors")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        status = json.loads(result.stdout)
+        self.assertEqual(status["state"], "awaiting_proposal")
+        self.assertIsNone(status["run_bundle"])
+        audit = Path(status["job"]) / status["last_attempt"] / "attempt.json"
+        self.assertEqual(json.loads(audit.read_text())["model_calls"], [])
 
     def test_relay_resumes_and_duplicate_event_keeps_one_comparison(self):
         job = self.start()

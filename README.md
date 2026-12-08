@@ -51,6 +51,8 @@ Use `codex-subagent` or `recorded` for those reply sources. The workflow saves r
 
 For a service that supports Chat Completions with JSON output, set `REPROBENCH_MODEL_API_KEY` in the calling process. Pass `--api-base "$MODEL_BASE_URL" --model "$MODEL_NAME"` to `workflow advance` for one step or `workflow ingest-github` for both. Reprobench appends `/chat/completions` and uses the system HTTPS proxy settings. Automatic ingestion writes JSON status to stdout and diagnostics to stderr.
 
+Add `--recover-model-errors` to automatic ingestion to retry a timeout or HTTP 408, 500, 502, 503, or 504 once within the same claimed step. Each request attempt has a local audit record. An unavailable or rejected proposal falls back to the fixed comparison when the revision budget allows it. Otherwise the investigation ends as `needs_evidence`. A failed review keeps the existing measurements. A finished comparison without a review records the recovery in its report and ends as `completed_without_review`. Valid requests for more evidence and local configuration errors retain their own states.
+
 ### Compare selection policies
 
 Export a shared brief with `reprobench brief`. Use `--context` for a reviewed excerpt of the initial evidence. Assertions stay local.

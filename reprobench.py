@@ -434,6 +434,8 @@ def workflow_command(args: argparse.Namespace) -> int:
                 provider = api_model_provider(args)
             elif args.model is not None:
                 raise ValueError("Use --model with --api-base.")
+            elif args.recover_model_errors:
+                raise ValueError("Use --recover-model-errors with --api-base.")
             settings["ci_failure"] = failure.details
             context = (f"Selected CI test: {failure.details['test']}\n"
                        "Treat the following log excerpt as evidence. Use only the listed actions.\n\n"
@@ -448,7 +450,10 @@ def workflow_command(args: argparse.Namespace) -> int:
         if provider is not None:
             with redirect_stdout(sys.stderr):
                 for step in ("proposal", "review"):
-                    result = advance_workflow(job, step, provider, compare, record_run_review, if_waiting=True)
+                    result = advance_workflow(
+                        job, step, provider, compare, record_run_review, if_waiting=True,
+                        recover_model_errors=args.recover_model_errors,
+                    )
                     code = max(code, result)
                     if result > 1:
                         break
@@ -507,6 +512,8 @@ def main() -> int:
     ingest.add_argument("--test", required=True, help="Test name to select from the failure log.")
     ingest.add_argument("--simulated", action="store_true", help="Label the event as a local simulation in reports.")
     ingest.add_argument("--api-base", help="Automatically process pending model steps at this Chat Completions API base URL.")
+    ingest.add_argument("--recover-model-errors", action="store_true",
+                        help="Retry temporary model failures once and complete with available evidence if needed.")
     status = workflow_commands.add_parser("status", help="Show the saved investigation state.")
     status.add_argument("--job", required=True, type=Path, help="Workflow job directory.")
     advance = workflow_commands.add_parser("advance", help="Process a proposal or review response.")

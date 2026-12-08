@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from contextlib import closing
+from functools import partial
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -10,8 +11,9 @@ import sys
 from time import monotonic
 from uuid import uuid4
 
-from reprobench_models import ModelReply
+from reprobench_models import ModelReply, ModelRequestError
 from reprobench_proposals import ProposalImport, load_object, make_feedback
+from reprobench_report import write_report_files
 
 
 def start_workflow(output: Path, event_id: str, settings: dict, brief: dict, *,
@@ -59,6 +61,7 @@ def advance_workflow(
     record_review: Callable[[Path, Path, str], int],
     *,
     if_waiting: bool = False,
+    recover_model_errors: bool = False,
 ) -> int:
     job = job.resolve()
     workflow = load_workflow(job)
@@ -89,46 +92,69 @@ def advance_workflow(
         feedback = load_feedback(job / run_bundle) if step == "review" else None
         request = model_request(step, brief, feedback)
         write_json(attempt / "request.json", request)
-        started = monotonic()
-        try:
-            reply = get_reply(request)
-        except (OSError, ValueError) as error:
-            write_json(attempt / "attempt.json", {
-                "step": step, "status": "model_error", "error": str(error), "reply_fetch_seconds": monotonic() - started,
-            })
+        reply, audit = request_reply(attempt, request, get_reply, recover_model_errors)
+        if reply is None and (not recover_model_errors or not audit["model_calls"]):
             finish_step(job, attempt_name, waiting, run_bundle)
-            print(f"Model step failed. {error}", file=sys.stderr)
             return 2
 
-        write_json(attempt / "attempt.json", {
-            "step": step, "source": reply.source, "model": reply.model, "reply_fetch_seconds": monotonic() - started,
-        })
         answer = attempt / "response.json"
-        answer.write_bytes(reply.text.encode("utf-8"))
+        if reply is not None:
+            answer.write_bytes(reply.text.encode("utf-8"))
+
+        recovery = None
         if step == "review":
-            code = record_review(job / run_bundle, answer, reply.source)
+            code = record_review(job / run_bundle, answer, reply.source) if reply is not None else 2
             state = "completed" if code == 0 else waiting
+            if recover_model_errors and code == 2:
+                recovery = "review_unavailable"
+                state, code = "completed_without_review", 0
         else:
             settings = json.loads(workflow["settings"])
             brief_path = attempt / "brief.json"
             write_json(brief_path, brief)
             alternatives = settings["alternatives"]
-            code = compare(
-                Path(settings["template"]), Path(settings["case"]), attempt / "execution", settings["timeout"],
-                max_revisions=settings["max_revisions"], imported=ProposalImport(brief_path, answer, reply.source, None),
+            comparison = partial(
+                compare, Path(settings["template"]), Path(settings["case"]), attempt / "execution", settings["timeout"],
+                max_revisions=settings["max_revisions"],
                 alternatives_path=Path(alternatives) if alternatives else None,
                 ci_failure=settings.get("ci_failure"),
             )
+            code = comparison(imported=ProposalImport(brief_path, answer, reply.source, None)) if reply is not None else 2
+            if recover_model_errors and code == 2:
+                if "compare_revisions" in brief["available_actions"]:
+                    recovery = "fixed_rule"
+                    code = comparison(fixed_brief=brief_path)
+                else:
+                    recovery, code = "needs_evidence", 1
+
+            state = "needs_evidence" if code == 1 else waiting
             runs = list((attempt / "execution").glob("run-*"))
             if runs:
                 (bundle,) = runs
                 run_bundle = bundle.relative_to(job).as_posix()
-                state = "interrupted" if code == 130 else "awaiting_review"
-                if state == "awaiting_review":
+                if code == 130:
+                    state = "interrupted"
+                elif recovery is not None:
+                    state = "completed_without_review"
+                else:
+                    state = "awaiting_review"
                     feedback = load_feedback(bundle)
                     write_json(job / "review-request.json", model_request("review", brief, feedback))
-            else:
-                state = "needs_evidence" if code == 1 else waiting
+
+        if recovery is not None:
+            reason = audit["error"] if reply is None else f"The model {step} was rejected."
+            if recovery == "needs_evidence":
+                reason += " The revision budget does not allow the fixed comparison."
+            decision = {"step": step, "action": recovery, "reason": reason, "model_calls": len(audit["model_calls"])}
+            audit["recovery"] = decision
+            write_json(attempt / "attempt.json", audit)
+            if run_bundle is not None:
+                bundle = job / run_bundle
+                report_path = bundle / "report.json"
+                report = load_object(report_path.read_text(encoding="utf-8"), "Report")
+                report["model_recovery"] = decision
+                write_json(report_path, report)
+                write_report_files(bundle, report)
     except KeyboardInterrupt:
         finish_step(job, attempt_name, "interrupted", run_bundle)
         raise
@@ -138,6 +164,36 @@ def advance_workflow(
 
     finish_step(job, attempt_name, state, run_bundle)
     return code
+
+
+def request_reply(
+    attempt: Path, request: dict, get_reply: Callable[[dict], ModelReply], retry: bool,
+) -> tuple[ModelReply | None, dict]:
+    calls = []
+    for index in range(2 if retry else 1):
+        started = monotonic()
+        try:
+            reply = get_reply(request)
+        except (OSError, ValueError) as error:
+            reply = None
+            call = {"status": "model_error", "error": str(error)}
+            attempted = isinstance(error, ModelRequestError)
+            retry_next = retry and index == 0 and attempted and error.retryable
+            print(f"Model step failed. {error}", file=sys.stderr)
+        else:
+            call = {"source": reply.source, "model": reply.model}
+            attempted = True
+            retry_next = False
+        call["reply_fetch_seconds"] = monotonic() - started
+        if attempted:
+            calls.append(call)
+        audit = {"step": request["step"], **call}
+        if retry:
+            audit["model_calls"] = calls
+        write_json(attempt / "attempt.json", audit)
+        if not retry_next:
+            break
+    return reply, audit
 
 
 def model_request(step: str, brief: dict, feedback: dict | None = None) -> dict:

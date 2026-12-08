@@ -17,6 +17,14 @@ class ModelReply:
     model: str | None = None
 
 
+class ModelRequestError(ValueError):
+    """An attempted model request failed at the transport or response boundary."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
 class RejectRedirects(HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, new_url):
         return None
@@ -51,21 +59,23 @@ def chat_reply(request: dict, *, base_url: str, model: str, key_env: str, timeou
     try:
         with opener.open(call, timeout=timeout) as response:
             if response.status != 200:
-                raise ValueError(f"Model endpoint returned HTTP {response.status}.")
+                raise ModelRequestError(f"Model endpoint returned HTTP {response.status}.")
             content = response.read()
     except HTTPError as error:
         error.close()
-        raise ValueError(f"Model endpoint returned HTTP {error.code}.") from error
+        raise ModelRequestError(
+            f"Model endpoint returned HTTP {error.code}.", retryable=error.code in (408, 500, 502, 503, 504),
+        ) from error
     except (OSError, HTTPException) as error:
         reason = error.reason if isinstance(error, URLError) else error
         if isinstance(reason, TimeoutError):
-            raise ValueError("The model request timed out.") from error
-        raise ValueError("Could not complete the model request.") from error
+            raise ModelRequestError("The model request timed out.", retryable=True) from error
+        raise ModelRequestError("Could not complete the model request.") from error
 
     try:
         message = json.loads(content)["choices"][0]["message"]["content"]
     except (ValueError, KeyError, IndexError, TypeError) as error:
-        raise ValueError("The model endpoint returned an invalid Chat Completions response.") from error
+        raise ModelRequestError("The model endpoint returned an invalid Chat Completions response.") from error
     if not isinstance(message, str) or not message.strip():
-        raise ValueError("The model endpoint returned an empty reply.")
+        raise ModelRequestError("The model endpoint returned an empty reply.")
     return ModelReply(message, "chat-completions", model)

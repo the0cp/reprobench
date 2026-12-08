@@ -96,6 +96,7 @@ def render_report(report: dict) -> str:
     }[outcome]
     evidence = f"<h3>Recorded evidence</h3><pre>{text(case['evidence'])}</pre>" if case.get("evidence") else ""
     needed = f"<p><strong>Evidence still needed</strong> {text(case['evidence_needed'])}</p>" if case.get("evidence_needed") else ""
+    recovery = report.get("model_recovery")
 
     return f"""<!doctype html>
 <html lang="en">
@@ -126,6 +127,7 @@ def render_report(report: dict) -> str:
     {needed}
   </section>
   {execution_section(report)}
+  {recovery_section(recovery) if recovery else ''}
   <section aria-labelledby="plan-heading">
     <h2 id="plan-heading">Evidence and plan</h2>
     <dl>
@@ -144,6 +146,15 @@ def render_report(report: dict) -> str:
 </body>
 </html>
 """
+
+
+def recovery_section(recovery: dict) -> str:
+    label = {"fixed_rule": "Fixed-rule fallback", "review_unavailable": "Model review unavailable"}[recovery["action"]]
+    return f"""<section aria-labelledby="recovery-heading">
+      <h2 id="recovery-heading">{text(label)}</h2>
+      <p>{text(recovery['reason'])}</p>
+      <dl><dt>Model request attempts</dt><dd>{text(recovery['model_calls'])}</dd></dl>
+    </section>"""
 
 
 def ci_section(failure: dict) -> str:

@@ -410,7 +410,7 @@ def prepare_brief(args: argparse.Namespace, *, context: str | None = None) -> di
 
 def workflow_command(args: argparse.Namespace) -> int:
     from reprobench_models import relay_reply
-    from reprobench_workflow import advance_workflow, start_workflow, workflow_status
+    from reprobench_workflow import advance_workflow, run_fixed_rule, start_workflow, workflow_status
 
     if args.workflow_command in ("start", "ingest-github"):
         if not 1 <= args.timeout <= 300:
@@ -428,9 +428,9 @@ def workflow_command(args: argparse.Namespace) -> int:
             if failure is None:
                 print(json.dumps({"state": "ignored", "reason": "Expected a completed failed workflow run."}))
                 return 0
+            if (args.fixed_rule or args.api_base is not None) and platform.system() != "Linux":
+                raise ValueError("The C runner requires Linux.")
             if args.api_base is not None:
-                if platform.system() != "Linux":
-                    raise ValueError("The C runner requires Linux.")
                 provider = api_model_provider(args)
             elif args.model is not None:
                 raise ValueError("Use --model with --api-base.")
@@ -447,7 +447,10 @@ def workflow_command(args: argparse.Namespace) -> int:
         else:
             job = start_workflow(args.output, args.event_id, settings, prepare_brief(args))
         code = 0
-        if provider is not None:
+        if args.workflow_command == "ingest-github" and args.fixed_rule:
+            with redirect_stdout(sys.stderr):
+                code = run_fixed_rule(job, compare)
+        elif provider is not None:
             with redirect_stdout(sys.stderr):
                 for step in ("proposal", "review"):
                     result = advance_workflow(
@@ -493,7 +496,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("compare", help="Compile and compare two registered revisions.")
     prepare = commands.add_parser("brief", help="Export initial evidence for a model proposal.")
-    workflow = commands.add_parser("workflow", help="Run a resumable investigation with model steps.")
+    workflow = commands.add_parser("workflow", help="Run a resumable failure investigation.")
     workflow_commands = workflow.add_subparsers(dest="workflow_command", required=True)
     start = workflow_commands.add_parser("start", help="Create or find an investigation for an event.")
     ingest = workflow_commands.add_parser("ingest-github", help="Open an investigation from a failed GitHub Actions run.")
@@ -511,7 +514,9 @@ def main() -> int:
     ingest.add_argument("--log", required=True, type=Path, help="Plain-text test log from the selected GitHub Actions run.")
     ingest.add_argument("--test", required=True, help="Test name to select from the failure log.")
     ingest.add_argument("--simulated", action="store_true", help="Label the event as a local simulation in reports.")
-    ingest.add_argument("--api-base", help="Automatically process pending model steps at this Chat Completions API base URL.")
+    selection = ingest.add_mutually_exclusive_group()
+    selection.add_argument("--fixed-rule", action="store_true", help="Run the registered comparison without a model.")
+    selection.add_argument("--api-base", help="Automatically process pending model steps at this Chat Completions API base URL.")
     ingest.add_argument("--recover-model-errors", action="store_true",
                         help="Retry temporary model failures once and complete with available evidence if needed.")
     status = workflow_commands.add_parser("status", help="Show the saved investigation state.")

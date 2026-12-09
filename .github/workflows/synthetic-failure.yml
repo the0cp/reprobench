@@ -1,0 +1,33 @@
+name: Synthetic measurement test
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  measurement:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the baseline reading
+        id: measurement
+        shell: bash
+        run: python3 -B tests/synthetic_failure.py 2>&1 | tee "$RUNNER_TEMP/measurement.log"
+      - name: Save the failing test log
+        id: log
+        if: failure() && steps.measurement.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: measurement-log-${{ github.run_attempt }}-${{ hashFiles('tests/synthetic_case.py', 'tests/synthetic_failure.py') }}
+          path: ${{ runner.temp }}/measurement.log
+          if-no-files-found: error
+      - name: Link to the follow-up investigation
+        if: failure() && steps.log.outputs.artifact-url != ''
+        run: |
+          printf 'Open [investigations](%s/%s/actions/workflows/investigate-failure.yml) and select **Measurement test #%s (attempt %s)** for the report.\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"

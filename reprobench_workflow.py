@@ -1,7 +1,7 @@
 """Persist and advance one budgeted investigation per event."""
 
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import partial
 from hashlib import sha256
 import json
@@ -53,6 +53,75 @@ def workflow_status(job: Path) -> dict:
     }
 
 
+@contextmanager
+def claim_step(job: Path, step: str, *, if_waiting: bool):
+    workflow = load_workflow(job)
+    waiting = f"awaiting_{step}"
+    if workflow["state"] != waiting:
+        if if_waiting:
+            yield workflow, None
+            return
+        raise ValueError(f"Workflow is {workflow['state']}. A {step} response cannot advance it.")
+
+    attempt_name = f"attempt-{uuid4().hex}"
+    with closing(sqlite3.connect(job / "workflow.sqlite3")) as db, db:
+        claimed = db.execute(
+            "UPDATE workflow SET state = ?, last_attempt = ? WHERE id = 1 AND state = ?",
+            (f"running_{step}", attempt_name, waiting),
+        )
+    if claimed.rowcount != 1:
+        if if_waiting:
+            yield load_workflow(job), None
+            return
+        raise ValueError("Another worker advanced this workflow step.")
+
+    attempt = job / attempt_name
+    try:
+        attempt.mkdir()
+        yield workflow, attempt
+    except (KeyboardInterrupt, OSError, ValueError, sqlite3.Error) as error:
+        report = next((attempt / "execution").glob("run-*/report.json"), None)
+        bundle = report.parent.relative_to(job).as_posix() if report else workflow["run_bundle"]
+        state = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+        finish_step(job, attempt_name, state, bundle)
+        raise
+
+
+def prepare_comparison(compare: Callable[..., int], attempt: Path, workflow: sqlite3.Row, brief: dict):
+    settings = json.loads(workflow["settings"])
+    brief_path = attempt / "brief.json"
+    write_json(brief_path, brief)
+    alternatives = settings["alternatives"]
+    comparison = partial(
+        compare, Path(settings["template"]), Path(settings["case"]), attempt / "execution", settings["timeout"],
+        max_revisions=settings["max_revisions"], alternatives_path=Path(alternatives) if alternatives else None,
+        ci_failure=settings.get("ci_failure"),
+    )
+    return comparison, brief_path
+
+
+def run_fixed_rule(job: Path, compare: Callable[..., int]) -> int:
+    with claim_step(job, "proposal", if_waiting=True) as (workflow, attempt):
+        if attempt is None:
+            return {"needs_evidence": 1, "failed": 2, "interrupted": 130}.get(workflow["state"], 0)
+        brief = json.loads(workflow["brief"])
+        audit = {"step": "proposal", "source": "Fixed rule", "brief_id": brief["brief_id"], "model_calls": []}
+        if "compare_revisions" not in brief["available_actions"]:
+            reason = "The revision budget does not allow the fixed comparison."
+            write_json(attempt / "attempt.json", {**audit, "action": "request_evidence", "reason": reason})
+            print(reason, file=sys.stderr)
+            finish_step(job, attempt.name, "needs_evidence", None)
+            return 1
+
+        write_json(attempt / "attempt.json", {**audit, "action": "compare_revisions"})
+        comparison, brief_path = prepare_comparison(compare, attempt, workflow, brief)
+        code = comparison(fixed_brief=brief_path)
+        (bundle,) = (attempt / "execution").glob("run-*")
+        state = {0: "completed", 1: "needs_evidence", 130: "interrupted"}[code]
+        finish_step(job, attempt.name, state, bundle.relative_to(job).as_posix())
+        return code
+
+
 def advance_workflow(
     job: Path,
     step: str,
@@ -64,28 +133,11 @@ def advance_workflow(
     recover_model_errors: bool = False,
 ) -> int:
     job = job.resolve()
-    workflow = load_workflow(job)
     waiting = f"awaiting_{step}"
-    if workflow["state"] != waiting:
-        if if_waiting:
+    with claim_step(job, step, if_waiting=if_waiting) as (workflow, attempt):
+        if attempt is None:
             return 0
-        raise ValueError(f"Workflow is {workflow['state']}. A {step} response cannot advance it.")
-
-    attempt_name = f"attempt-{uuid4().hex}"
-    with closing(sqlite3.connect(job / "workflow.sqlite3")) as db, db:
-        claimed = db.execute(
-            "UPDATE workflow SET state = ?, last_attempt = ? WHERE id = 1 AND state = ?",
-            (f"running_{step}", attempt_name, waiting),
-        )
-        if claimed.rowcount != 1:
-            if if_waiting:
-                return 0
-            raise ValueError("Another worker advanced this workflow step.")
-
-    attempt = job / attempt_name
-    run_bundle = workflow["run_bundle"]
-    try:
-        attempt.mkdir()
+        run_bundle = workflow["run_bundle"]
         brief = json.loads(workflow["brief"])
         if step == "review" and run_bundle is None:
             raise ValueError("A workflow review requires a saved run.")
@@ -94,7 +146,7 @@ def advance_workflow(
         write_json(attempt / "request.json", request)
         reply, audit = request_reply(attempt, request, get_reply, recover_model_errors)
         if reply is None and (not recover_model_errors or not audit["model_calls"]):
-            finish_step(job, attempt_name, waiting, run_bundle)
+            finish_step(job, attempt.name, waiting, run_bundle)
             return 2
 
         answer = attempt / "response.json"
@@ -109,16 +161,7 @@ def advance_workflow(
                 recovery = "review_unavailable"
                 state, code = "completed_without_review", 0
         else:
-            settings = json.loads(workflow["settings"])
-            brief_path = attempt / "brief.json"
-            write_json(brief_path, brief)
-            alternatives = settings["alternatives"]
-            comparison = partial(
-                compare, Path(settings["template"]), Path(settings["case"]), attempt / "execution", settings["timeout"],
-                max_revisions=settings["max_revisions"],
-                alternatives_path=Path(alternatives) if alternatives else None,
-                ci_failure=settings.get("ci_failure"),
-            )
+            comparison, brief_path = prepare_comparison(compare, attempt, workflow, brief)
             code = comparison(imported=ProposalImport(brief_path, answer, reply.source, None)) if reply is not None else 2
             if recover_model_errors and code == 2:
                 if "compare_revisions" in brief["available_actions"]:
@@ -155,15 +198,8 @@ def advance_workflow(
                 report["model_recovery"] = decision
                 write_json(report_path, report)
                 write_report_files(bundle, report)
-    except KeyboardInterrupt:
-        finish_step(job, attempt_name, "interrupted", run_bundle)
-        raise
-    except (OSError, ValueError, sqlite3.Error):
-        finish_step(job, attempt_name, "failed", run_bundle)
-        raise
-
-    finish_step(job, attempt_name, state, run_bundle)
-    return code
+        finish_step(job, attempt.name, state, run_bundle)
+        return code
 
 
 def request_reply(

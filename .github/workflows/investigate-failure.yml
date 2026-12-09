@@ -1,0 +1,64 @@
+name: Investigate measurement failure
+run-name: "Measurement test #${{ github.event.workflow_run.run_number }} (attempt ${{ github.event.workflow_run.run_attempt }})"
+
+on:
+  workflow_run:
+    workflows: ["Synthetic measurement test"]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  investigate:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.workflow_run.head_branch == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download the log for this run, attempt, and fixture
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          name: measurement-log-${{ github.event.workflow_run.run_attempt }}-${{ hashFiles('tests/synthetic_case.py', 'tests/synthetic_failure.py') }}
+          path: ${{ runner.temp }}/intake
+      - name: Investigate with the registered fixture
+        id: compare
+        shell: bash
+        run: |
+          scratch="$RUNNER_TEMP/reprobench"
+          python3 -B tests/synthetic_case.py "$scratch/input"
+          result=0
+          python3 -B -m reprobench workflow ingest-github --fixed-rule \
+            --event "$GITHUB_EVENT_PATH" --log "$RUNNER_TEMP/intake/measurement.log" \
+            --test test_measurement --template "$scratch/input" \
+            --case "$scratch/input/case.json" --output "$scratch/jobs" > "$scratch/status.json" || result=$?
+          cat "$scratch/status.json"
+          jq -er 'select(.run_bundle) | "bundle=\(.job)/\(.run_bundle)"' "$scratch/status.json" >> "$GITHUB_OUTPUT"
+          exit "$result"
+      - name: Publish the measured report and replay bundle
+        id: report
+        if: ${{ !cancelled() && steps.compare.outputs.bundle != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: investigation-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.compare.outputs.bundle }}/report.html
+            ${{ steps.compare.outputs.bundle }}/report.json
+            ${{ steps.compare.outputs.bundle }}/reproduction.zip
+          if-no-files-found: error
+      - name: Link the failure and the report
+        if: ${{ !cancelled() && steps.report.outputs.artifact-url != '' }}
+        env:
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          REPORT_URL: ${{ steps.report.outputs.artifact-url }}
+        run: printf '[Failed measurement test](%s) · [Download the investigation report and replay ZIP](%s)\n' "$RUN_URL" "$REPORT_URL" >> "$GITHUB_STEP_SUMMARY"

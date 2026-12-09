@@ -162,6 +162,82 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("positive GitHub repository, workflow run, and run attempt IDs", invalid.stderr)
         self.assertFalse(self.jobs.exists())
 
+    def test_github_intake_rejects_malformed_commit_hashes(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        for value in ("a" * 39, "a" * 41, "a" * 63, "a" * 65, "g" * 40, "g" * 64):
+            with self.subTest(head_sha=value):
+                result = self.ingest_github(head_sha=value)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("full head commit SHA", result.stderr)
+        self.assertFalse(self.jobs.exists())
+
+    def test_github_fixed_rule_investigates_a_measured_failure_once(self):
+        failed = subprocess.run([sys.executable, "-B", "tests/synthetic_failure.py"], cwd=ROOT,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        self.assertEqual(failed.returncode, 1, failed.stdout)
+        self.assertIn(b"7 != 5", failed.stdout)
+        (self.directory / "ci.log").write_bytes(failed.stdout)
+        head_sha = "Ab" * 32
+        pending = self.ingest_github(head_sha=head_sha)
+        self.assertEqual(pending.returncode, 0, pending.stderr)
+        self.assertEqual(json.loads(pending.stdout)["state"], "awaiting_proposal")
+        first = self.ingest_github("--fixed-rule", head_sha=head_sha)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        status = json.loads(first.stdout)
+        self.assertEqual(status["state"], "completed")
+        job = Path(status["job"])
+        bundle = job / status["run_bundle"]
+        report = json.loads((bundle / "report.json").read_text())
+        self.assertEqual(report["ci_failure"]["head_sha"], head_sha.lower())
+        self.assertEqual(report["ci_failure"]["log_sha256"], sha256(failed.stdout).hexdigest())
+        self.assertIn("7 != 5", report["ci_failure"]["log_excerpt"])
+        self.assertEqual(report["selection"]["source"], "Fixed rule")
+        self.assertEqual(report["execution_source"], "Measured during this run")
+        self.assertEqual([row["actual"] for row in report["observations"]],
+                         [{"baseline": 7, "candidate": 5}, {"baseline": 3, "candidate": 3}])
+        audit = json.loads((job / status["last_attempt"] / "attempt.json").read_text())
+        self.assertEqual(audit["model_calls"], [])
+        self.assertEqual(audit["brief_id"], report["selection"]["brief_id"])
+        self.assertNotIn("model_recovery", report)
+        self.assertFalse((job / "review-request.json").exists())
+        self.assertTrue((bundle / "report.html").is_file())
+        with ZipFile(bundle / "reproduction.zip") as archive:
+            self.assertEqual(json.loads(archive.read("report.json")), report)
+
+        repeated = self.ingest_github("--fixed-rule", head_sha=head_sha)
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertEqual(json.loads(repeated.stdout), status)
+        self.assertEqual(list(job.glob("attempt-*/execution/run-*")), [bundle])
+
+    def test_github_fixed_rule_respects_the_budget_and_retains_unexpected_measurements(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        for _ in range(2):
+            limited = self.ingest_github("--fixed-rule", "--max-revisions", "1")
+            self.assertEqual(limited.returncode, 1, limited.stderr)
+            status = json.loads(limited.stdout)
+            self.assertEqual(status["state"], "needs_evidence")
+            self.assertIsNone(status["run_bundle"])
+        (attempt,) = Path(status["job"]).glob("attempt-*")
+        self.assertFalse((attempt / "execution").exists())
+        audit = json.loads((attempt / "attempt.json").read_text())
+        self.assertEqual(audit["action"], "request_evidence")
+        self.assertIn("budget", audit["reason"])
+
+        path = self.template / "case.json"
+        case = json.loads(path.read_text())
+        case["samples"][0]["expected"]["candidate"] = 99
+        path.write_text(json.dumps(case))
+        for _ in range(2):
+            different = self.ingest_github("--fixed-rule", run_attempt=2)
+            self.assertEqual(different.returncode, 1, different.stderr)
+            status = json.loads(different.stdout)
+            self.assertEqual(status["state"], "needs_evidence")
+        (bundle,) = Path(status["job"]).glob("attempt-*/execution/run-*")
+        self.assertEqual(bundle, Path(status["job"]) / status["run_bundle"])
+        report = json.loads((bundle / "report.json").read_text())
+        self.assertEqual(report["outcome"], "different")
+        self.assertEqual(report["observations"][0]["actual"]["candidate"], 5)
+
     def test_github_automatic_api_resumes_at_the_failed_step(self):
         (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
         requests = []
@@ -379,7 +455,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.status(job)["state"], "failed")
 
     def test_chat_completions_retries_and_claims_the_model_step_once(self):
-        job = self.start()
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        opened = self.ingest_github()
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        job = Path(json.loads(opened.stdout)["job"])
         requests = []
         received_proposal = Event()
         release_proposal = Event()
@@ -430,6 +509,10 @@ class WorkflowTests(unittest.TestCase):
                         duplicate = self.run_cli("advance", "--step", "proposal", *api)
                         self.assertEqual(duplicate.returncode, 2)
                         self.assertIn("running_proposal", duplicate.stderr)
+                        fixed = self.ingest_github("--fixed-rule")
+                        self.assertEqual(fixed.returncode, 0, fixed.stderr)
+                        self.assertEqual(json.loads(fixed.stdout)["state"], "running_proposal")
+                        self.assertEqual(list(job.glob("attempt-*/execution/run-*")), [])
                     finally:
                         release_proposal.set()
                     _, stderr = first.communicate(timeout=25)

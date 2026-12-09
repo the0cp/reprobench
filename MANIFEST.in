@@ -1,4 +1,4 @@
 global-exclude *
 include MANIFEST.in README.md pyproject.toml reprobench.py reprobench_report.py reprobench_proposals.py
 include reprobench_models.py reprobench_workflow.py reprobench_github.py
-include tests/synthetic_case.py tests/test_reprobench.py tests/test_workflow.py
+include tests/synthetic_case.py tests/synthetic_failure.py tests/test_reprobench.py tests/test_workflow.py

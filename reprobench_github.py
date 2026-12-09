@@ -53,7 +53,7 @@ def read_github_failure(event_path: Path, log_path: Path, test: str, *, simulate
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", name):
         raise ValueError("Expected a GitHub repository name in owner/repository form.")
     if not isinstance(workflow, str) or not workflow.strip() or not isinstance(head_sha, str) or not re.fullmatch(
-        r"[a-fA-F0-9]{40}", head_sha
+        r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", head_sha
     ):
         raise ValueError("Expected a workflow name and a full head commit SHA.")
     if not test.strip() or not test.isprintable():

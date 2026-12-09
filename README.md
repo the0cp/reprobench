@@ -53,7 +53,7 @@ reprobench workflow ingest-github \
   --output "$scratch/jobs"
 ```
 
-Use `--simulated` for locally generated events. The same event reopens the existing job; a new GitHub run attempt gets its own job.
+The job waits for a proposal by default. Add `--fixed-rule` to run both revisions without a model key. A budget below two revisions yields `needs_evidence`. Use `--simulated` for locally generated events. Duplicate deliveries reuse the job in the same output directory. A new run attempt gets its own job.
 
 Advance the investigation after the model returns a proposal or review:
 
@@ -64,6 +64,8 @@ reprobench workflow status  --job "$job"
 ```
 
 If the environment supports Chat Completions, set `REPROBENCH_MODEL_API_KEY` and pass `--api-base` / `--model` to call the model automatically.
+
+To try the hosted demo, open **Actions → Synthetic measurement test → Run workflow** on the default branch. The baseline test fails on input `05`. Follow its summary to **Investigate measurement failure** and select the matching run number and attempt. Its artifact contains the HTML report, JSON, and replay ZIP.
 
 ## Register a comparison
 

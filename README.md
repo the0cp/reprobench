@@ -1,10 +1,18 @@
 # Reprobench
 
-Reprobench turns a failed test into a repeatable experiment. A fixed rule or a model selects a registered comparison. Reprobench checks the evidence and budget, runs the C implementations, and saves the measurements and a replay bundle.
+Turn a failed test into a repeatable controlled experiment.
+
+Given two registered C implementations (baseline and candidate), Reprobench:
+
+1. Compiles and runs them
+2. Measures results on fixed inputs
+3. Checks assertions and produces a reproducible report + replay bundle
+
+It supports a fixed selection rule, or letting a model choose and review experiments within a budget.
 
 ## Quick start
 
-Use Linux or WSL with Python 3.11+ and `cc` in `/usr/bin` or `/bin`.
+Requires Linux or WSL, Python 3.11+, and system `cc`.
 
 ```sh
 python3 -m venv .venv
@@ -13,82 +21,94 @@ python3 -m pip install .
 
 scratch=$(mktemp -d)
 python3 tests/synthetic_case.py "$scratch/input"
-reprobench compare --template "$scratch/input" --case "$scratch/input/case.json" \
+reprobench compare \
+  --template "$scratch/input" \
+  --case "$scratch/input/case.json" \
   --output "$scratch/runs"
 ```
 
-This run uses the fixed rule and needs no model key. The affected input `05` produces `7 → 5` and the control `03` produces `3 → 3`. Open `report.html` in the printed run directory. `Matched` means the measurements agree with the case assertions, including the expected faulty baseline.
+This run uses the fixed rule and needs no model key. Input `05` produces `7 → 5`, control input `03` produces `3 → 3`. Open `report.html` in the printed run directory. `Matched` means the measurements agree with the case assertions (including the expected faulty baseline).
 
-## Start an investigation
+## Main commands
 
-Supply a completed, failed `workflow_run` event and its plain-text test log. In a receiving GitHub Actions workflow, `GITHUB_EVENT_PATH` points to the event JSON. Choose the test name and its trusted experiment inputs. [GitHub Actions events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run)
+| Command | Purpose |
+| --- | --- |
+| `reprobench compare` | Run a comparison directly |
+| `reprobench brief` | Export initial evidence for a model proposal |
+| `reprobench workflow` | Start a resumable investigation from a CI failure |
+| `reprobench render` | Regenerate HTML report and ZIP from a saved run |
+| `reprobench record-review` | Record a model's review of a saved run |
+
+## Start an investigation from a GitHub Actions failure
+
+Feed a completed failed `workflow_run` event and its log:
 
 ```sh
-reprobench workflow ingest-github --event event.json --log failed-job.log --test test_measurement \
-  --template "$scratch/input" --case "$scratch/input/case.json" --output "$scratch/jobs"
+reprobench workflow ingest-github \
+  --event event.json \
+  --log failed-job.log \
+  --test test_measurement \
+  --template "$scratch/input" \
+  --case "$scratch/input/case.json" \
+  --output "$scratch/jobs"
 ```
 
-Use `--simulated` for locally generated events. Repeating the same event and inputs opens the saved job. A new GitHub run attempt gets its own job. The job keeps the original event and log locally. The model receives a bounded excerpt with common credentials and identifiers filtered. Review excerpts before enabling hosted inference.
+Use `--simulated` for locally generated events. The same event reopens the existing job; a new GitHub run attempt gets its own job.
 
-For other sources, start a job with a stable event ID.
-
-```sh
-reprobench workflow start --event-id example-ci-run-17 --template "$scratch/input" \
-  --case "$scratch/input/case.json" --output "$scratch/jobs"
-```
-
-## Select and review an experiment
-
-Set `$job` to the saved job directory. Give `proposal-request.json` to a model and save its original reply as `proposal.json`. The proposal step validates the action, cited inputs, and budget, runs the approved comparison, and writes `review-request.json` with the measurements. Give that request to the model and save the reply as `review.json`.
+Advance the investigation after the model returns a proposal or review:
 
 ```sh
 reprobench workflow advance --job "$job" --step proposal --response proposal.json --source human-relayed
-reprobench workflow advance --job "$job" --step review --response review.json --source human-relayed
-reprobench workflow status --job "$job"
+reprobench workflow advance --job "$job" --step review   --response review.json   --source human-relayed
+reprobench workflow status  --job "$job"
 ```
 
-Use `codex-subagent` or `recorded` for those reply sources. The workflow saves requests, replies, and results. It claims each step before requesting a reply. A model error leaves the step ready to retry. Delivering the same CI event resumes the pending step or returns the completed status.
-
-For a service that supports Chat Completions with JSON output, set `REPROBENCH_MODEL_API_KEY` in the calling process. Pass `--api-base "$MODEL_BASE_URL" --model "$MODEL_NAME"` to `workflow advance` for one step or `workflow ingest-github` for both. Reprobench appends `/chat/completions` and uses the system HTTPS proxy settings. Automatic ingestion writes JSON status to stdout and diagnostics to stderr.
-
-Add `--recover-model-errors` to automatic ingestion to retry a timeout or HTTP 408, 500, 502, 503, or 504 once within the same claimed step. Each request attempt has a local audit record. An unavailable or rejected proposal falls back to the fixed comparison when the revision budget allows it. Otherwise the investigation ends as `needs_evidence`. A failed review keeps the existing measurements. A finished comparison without a review records the recovery in its report and ends as `completed_without_review`. Valid requests for more evidence and local configuration errors retain their own states.
-
-### Compare selection policies
-
-Export a shared brief with `reprobench brief`. Use `--context` for a reviewed excerpt of the initial evidence. Assertions stay local.
-
-```sh
-reprobench brief --template "$scratch/input" --case "$scratch/input/case.json" \
-  --output "$scratch/brief"
-reprobench compare --template "$scratch/input" --case "$scratch/input/case.json" \
-  --brief "$scratch/brief"/brief-*.json --output "$scratch/fixed"
-```
-
-Add `--proposal proposal.json --proposal-source human-relayed` to use a model's validated choice. Keep the brief, timeout, and revision budget the same across policies. Add `--alternatives catalog.json` to both commands to offer more comparisons. The catalog maps actions to `template`, `case`, and `description`. Alternatives share the ordered sample IDs, origins, input bytes, and measurement unit. Their registries can declare a `changed_variable`.
-
-Use `--edited-proposal` to save an edit alongside the original reply. For a standalone run, give `feedback.json` to the model and save a reply matching `review_format`. Record it with `reprobench record-review --bundle path/to/run --response review.json --source human-relayed`.
+If the environment supports Chat Completions, set `REPROBENCH_MODEL_API_KEY` and pass `--api-base` / `--model` to call the model automatically.
 
 ## Register a comparison
 
-Use files from a trusted directory.
+Prepare these files in a trusted directory:
 
-- `baseline.c` and `candidate.c` take one fixed-width hexadecimal argument per sample and print one signed 64-bit decimal integer per input, in order. Send diagnostics to stderr. Reprobench builds with `cc -std=c11 -O0 -Wall -Wextra` and supplies a minimal environment.
-- `registry.json` defines a versioned `id`, measurement `unit`, `input_bytes` from 1 to 64, and `baseline` and `candidate` entries under `revisions` with `version`, `source_ref`, and `sha256`. Generate digests with `sha256sum baseline.c candidate.c`. Optional `display` settings use `unit` and `decimal_places` to format fixed-point readings.
-- `case.json` sets `template` to the registry ID and lists 1 to 64 `samples` with unique `id` values, `origin`, `hex`, and `expected` measurements for both revisions. Origins are `Historical evidence`, `Synthetic input`, and `Captured input`. Optional fields are `question`, `evidence`, `if_matched`, `if_different`, and `evidence_needed`.
+**baseline.c / candidate.c**  
+Each program takes one fixed-width hexadecimal argument per sample and prints one signed 64-bit decimal integer per input, in order. Diagnostics go to stderr. Reprobench builds with:
 
-A comparison uses two revisions. With a smaller `--max-revisions` budget, a model can request more evidence. `--timeout` applies to each revision's combined build and execution and separately to the compiler version check.
+```
+cc -std=c11 -O0 -Wall -Wextra
+```
 
-## Read a report and replay
+**registry.json**  
+Defines `id`, measurement `unit`, `input_bytes` (1–64), and the baseline/candidate revisions (`version`, `source_ref`, `sha256`).
 
-The run directory contains `report.html`, `report.json`, and `reproduction.zip`. The report shows input provenance, what changed, measurements, assertions, commands, outputs, and elapsed time. Keep private evidence in a local output directory.
+**case.json**  
+Points to the registry and lists 1–64 samples. Each sample has:
 
-Extract a reviewed ZIP and run the command below inside the extracted directory. For a custom timeout, use the saved `rerun_from_bundle` command. Use `reprobench render --bundle path/to/run` to regenerate the page and ZIP for a saved run.
+- `id`
+- `origin` (`Historical evidence` / `Synthetic input` / `Captured input`)
+- `hex`
+- `expected` (values for both revisions)
+
+Optional fields: `question`, `evidence`, `if_matched`, `if_different`, `evidence_needed`.
+
+## Reports and replay
+
+Every run produces:
+
+- `report.html` — human-readable report
+- `report.json` — machine-readable result
+- `reproduction.zip` — full replay bundle
+
+To re-run from an extracted bundle:
 
 ```sh
 reprobench compare --template . --case case.json --output ../reruns
 ```
 
-Comparison exit codes are `0` for matched assertions, `1` for a difference, incomplete measurement, or request for more evidence, `2` for invalid input or a rejected proposal, and `130` for interruption.
+Exit codes:
+
+- `0` — all assertions matched
+- `1` — difference, incomplete measurement, or more evidence requested
+- `2` — invalid input or rejected proposal
+- `130` — interrupted
 
 ## Test
 
@@ -96,4 +116,4 @@ Comparison exit codes are `0` for matched assertions, `1` for a difference, inco
 python3 -B -m unittest discover -s tests -v
 ```
 
-Tests use generated C inputs and a local model endpoint. GitHub Actions runs the synthetic comparison and links its report and replay artifact from the job summary.
+GitHub Actions runs the synthetic comparison and links the report and replay artifact from the job summary.

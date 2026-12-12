@@ -97,6 +97,9 @@ def render_report(report: dict) -> str:
     evidence = f"<h3>Recorded evidence</h3><pre>{text(case['evidence'])}</pre>" if case.get("evidence") else ""
     needed = f"<p><strong>Evidence still needed</strong> {text(case['evidence_needed'])}</p>" if case.get("evidence_needed") else ""
     recovery = report.get("model_recovery")
+    usage = report.get("model_usage")
+    review = report.get("model_review")
+    reason = f"<dt>Rationale</dt><dd>{text(plan['reason'])}</dd>" if "reason" in plan else ""
 
     return f"""<!doctype html>
 <html lang="en">
@@ -127,16 +130,19 @@ def render_report(report: dict) -> str:
     {needed}
   </section>
   {execution_section(report)}
+  {usage_section(usage) if usage and usage['calls'] else ''}
   {recovery_section(recovery) if recovery else ''}
   <section aria-labelledby="plan-heading">
     <h2 id="plan-heading">Evidence and plan</h2>
     <dl>
       <dt>Selected by</dt><dd>{text(plan['source'])}</dd>
+      {reason}
       <dt>Held constant</dt><dd>{text(plan['held_constant'])}</dd>
       <dt>Changed</dt><dd>{text(plan['changed'])}</dd>
     </dl>
     {evidence}
   </section>
+  {review_section(review) if review else ''}
   <section aria-labelledby="replay-heading">
     <h2 id="replay-heading">Repeat the comparison</h2>
     <p>With Reprobench installed, extract the ZIP and run this command from the extracted directory.</p>
@@ -146,6 +152,40 @@ def render_report(report: dict) -> str:
 </body>
 </html>
 """
+
+
+def usage_section(usage: dict) -> str:
+    rows = []
+    for call in usage["requests"]:
+        seconds = call.get("reply_fetch_seconds")
+        duration = f"{seconds:.3f} s" if seconds is not None else "Unknown"
+        rows.append(f"""<tr><td>{text(call['step'])}</td>
+          <td>{text(call['provider'])} · {text(call['model'])}</td>
+          <td>{text(call.get('error', call['status']))}</td><td>{duration}</td>
+          <td class="number">{text(call.get('prompt_tokens', 'Unknown'))}</td>
+          <td class="number">{text(call.get('completion_tokens', 'Unknown'))}</td>
+          <td class="number">{text(call.get('total_tokens', 'Unknown'))}</td></tr>""")
+    limit = f" of {usage['max_calls']}" if usage["max_calls"] is not None else ""
+    tokens = usage["total_tokens"]
+    token_label = f"{tokens} total tokens" if tokens is not None else "Total token usage unknown"
+    return f"""<section aria-labelledby="usage-heading">
+      <h2 id="usage-heading">Model requests</h2>
+      <p>{text(usage['calls'])}{text(limit)} calls · {text(token_label)}</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Step</th><th>Provider and model</th><th>Result</th><th>Time</th>
+          <th class="number">Input</th><th class="number">Output</th><th class="number">Total</th></tr></thead>
+        <tbody>{''.join(rows)}</tbody>
+      </table></div>
+    </section>"""
+
+
+def review_section(review: dict) -> str:
+    return f"""<section aria-labelledby="review-heading">
+      <h2 id="review-heading">Model review</h2>
+      <p class="meta">{text(review['source'])} · Cited samples: {text(', '.join(review['evidence_ids']))}</p>
+      <p>{text(review['conclusion'])}</p>
+      <p><strong>Evidence still needed</strong> {text(review['evidence_needed'])}</p>
+    </section>"""
 
 
 def recovery_section(recovery: dict) -> str:

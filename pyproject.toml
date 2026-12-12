@@ -13,5 +13,5 @@ requires-python = ">=3.11"
 reprobench = "reprobench:main"
 
 [tool.setuptools]
-py-modules = ["reprobench", "reprobench_report", "reprobench_proposals", "reprobench_models", "reprobench_workflow", "reprobench_github"]
+py-modules = ["reprobench", "reprobench_report", "reprobench_proposals", "reprobench_models", "reprobench_workflow", "reprobench_github", "reprobench_evaluation"]
 include-package-data = false

@@ -11,7 +11,7 @@ import sys
 from time import monotonic
 from uuid import uuid4
 
-from reprobench_models import ModelReply, ModelRequestError
+from reprobench_models import ChatProvider, ModelReply, ModelRequestError, send_chat_request
 from reprobench_proposals import ProposalImport, load_object, make_feedback
 from reprobench_report import write_report_files
 
@@ -29,12 +29,16 @@ def start_workflow(output: Path, event_id: str, settings: dict, brief: dict, *,
             settings TEXT NOT NULL, brief TEXT NOT NULL, state TEXT NOT NULL,
             last_attempt TEXT, run_bundle TEXT
         )""")
+        initial_settings = {"max_model_calls": 4, **settings}
         created = db.execute("""INSERT OR IGNORE INTO workflow (id, event_id, settings, brief, state)
-            VALUES (1, ?, ?, ?, 'awaiting_proposal')""", (event_id, json.dumps(settings), json.dumps(brief)))
+            VALUES (1, ?, ?, ?, 'awaiting_proposal')""", (event_id, json.dumps(initial_settings), json.dumps(brief)))
         stored_event, stored_settings, stored_brief = db.execute(
             "SELECT event_id, settings, brief FROM workflow WHERE id = 1"
         ).fetchone()
-        if stored_event != event_id or json.loads(stored_settings) != settings or json.loads(stored_brief) != brief:
+        saved = json.loads(stored_settings)
+        if "max_model_calls" not in settings:
+            saved.pop("max_model_calls", None)
+        if stored_event != event_id or saved != settings or json.loads(stored_brief) != brief:
             raise ValueError("This event already belongs to a workflow with different inputs or budget.")
         if created.rowcount:
             for name, content in (intake_files or {}).items():
@@ -50,7 +54,40 @@ def workflow_status(job: Path) -> dict:
     return {
         "event_id": workflow["event_id"], "job": str(job.resolve()), "state": state,
         "request": next_request, "last_attempt": workflow["last_attempt"], "run_bundle": workflow["run_bundle"],
+        "model_usage": model_usage(job, workflow),
     }
+
+
+def reserve_request(attempt: Path, step: str, provider: ChatProvider, limit: int | None) -> int | None:
+    # Commit the reservation before sending. An interrupted HTTP request can still consume quota.
+    with closing(sqlite3.connect(attempt.parent / "workflow.sqlite3")) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS model_requests (
+            id INTEGER PRIMARY KEY, attempt TEXT NOT NULL, step TEXT NOT NULL,
+            provider TEXT NOT NULL, model TEXT NOT NULL, result TEXT
+        )""")
+        inserted = db.execute("""INSERT INTO model_requests (attempt, step, provider, model)
+            SELECT ?, ?, ?, ? WHERE ? IS NULL OR (SELECT COUNT(*) FROM model_requests) < ?""",
+            (attempt.name, step, provider.name, provider.model, limit, limit))
+        return inserted.lastrowid if inserted.rowcount else None
+
+
+def model_usage(job: Path, workflow: sqlite3.Row) -> dict | None:
+    limit = json.loads(workflow["settings"]).get("max_model_calls")
+    requests = []
+    with closing(sqlite3.connect(job / "workflow.sqlite3")) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_requests'").fetchone():
+            for step, provider, model, result in db.execute(
+                "SELECT step, provider, model, result FROM model_requests ORDER BY id"
+            ):
+                details = json.loads(result) if result else {"status": "reserved"}
+                requests.append({"step": step, "provider": provider, "model": model, **details})
+    if limit is None and not requests:
+        return None  # Jobs created before metering have no historical request counts.
+    summary = {"calls": len(requests), "max_calls": limit, "requests": requests}
+    for field in ("prompt_tokens", "completion_tokens", "total_tokens", "reply_fetch_seconds"):
+        values = [item.get(field) for item in requests]
+        summary[field] = sum(values) if None not in values else None
+    return summary
 
 
 @contextmanager
@@ -118,14 +155,16 @@ def run_fixed_rule(job: Path, compare: Callable[..., int]) -> int:
         code = comparison(fixed_brief=brief_path)
         (bundle,) = (attempt / "execution").glob("run-*")
         state = {0: "completed", 1: "needs_evidence", 130: "interrupted"}[code]
-        finish_step(job, attempt.name, state, bundle.relative_to(job).as_posix())
+        run_bundle = bundle.relative_to(job).as_posix()
+        update_report(job, workflow, run_bundle)
+        finish_step(job, attempt.name, state, run_bundle)
         return code
 
 
 def advance_workflow(
     job: Path,
     step: str,
-    get_reply: Callable[[dict], ModelReply],
+    get_reply: ChatProvider | Callable[[dict], ModelReply],
     compare: Callable[..., int],
     record_review: Callable[[Path, Path, str], int],
     *,
@@ -144,8 +183,12 @@ def advance_workflow(
         feedback = load_feedback(job / run_bundle) if step == "review" else None
         request = model_request(step, brief, feedback)
         write_json(attempt / "request.json", request)
-        reply, audit = request_reply(attempt, request, get_reply, recover_model_errors)
-        if reply is None and (not recover_model_errors or not audit["model_calls"]):
+        limit = json.loads(workflow["settings"]).get("max_model_calls")
+        reply, audit = request_reply(attempt, request, get_reply, recover_model_errors, limit)
+        recoverable = audit["model_calls"] or audit["status"] == "budget_exhausted"
+        if reply is None and not (recover_model_errors and recoverable):
+            if run_bundle is not None:
+                update_report(job, workflow, run_bundle)
             finish_step(job, attempt.name, waiting, run_bundle)
             return 2
 
@@ -154,9 +197,12 @@ def advance_workflow(
             answer.write_bytes(reply.text.encode("utf-8"))
 
         recovery = None
+        review = None
         if step == "review":
             code = record_review(job / run_bundle, answer, reply.source) if reply is not None else 2
             state = "completed" if code == 0 else waiting
+            if code == 0:
+                review = {"source": reply.source, **load_object(reply.text, "Review")}
             if recover_model_errors and code == 2:
                 recovery = "review_unavailable"
                 state, code = "completed_without_review", 0
@@ -184,6 +230,7 @@ def advance_workflow(
                     feedback = load_feedback(bundle)
                     write_json(job / "review-request.json", model_request("review", brief, feedback))
 
+        decision = None
         if recovery is not None:
             reason = audit["error"] if reply is None else f"The model {step} was rejected."
             if recovery == "needs_evidence":
@@ -191,41 +238,66 @@ def advance_workflow(
             decision = {"step": step, "action": recovery, "reason": reason, "model_calls": len(audit["model_calls"])}
             audit["recovery"] = decision
             write_json(attempt / "attempt.json", audit)
-            if run_bundle is not None:
-                bundle = job / run_bundle
-                report_path = bundle / "report.json"
-                report = load_object(report_path.read_text(encoding="utf-8"), "Report")
-                report["model_recovery"] = decision
-                write_json(report_path, report)
-                write_report_files(bundle, report)
+        if run_bundle is not None:
+            update_report(job, workflow, run_bundle, decision, review)
         finish_step(job, attempt.name, state, run_bundle)
         return code
 
 
+def update_report(job: Path, workflow: sqlite3.Row, run_bundle: str,
+                  recovery: dict | None = None, review: dict | None = None):
+    bundle = job / run_bundle
+    report_path = bundle / "report.json"
+    report = load_object(report_path.read_text(encoding="utf-8"), "Report")
+    if recovery is not None:
+        report["model_recovery"] = recovery
+    if review is not None:
+        report["model_review"] = review
+    report["model_usage"] = model_usage(job, workflow)
+    write_json(report_path, report)
+    write_report_files(bundle, report)
+
+
 def request_reply(
-    attempt: Path, request: dict, get_reply: Callable[[dict], ModelReply], retry: bool,
+    attempt: Path, request: dict, get_reply: ChatProvider | Callable[[dict], ModelReply],
+    retry: bool, limit: int | None,
 ) -> tuple[ModelReply | None, dict]:
     calls = []
     for index in range(2 if retry else 1):
+        request_id = None
         started = monotonic()
         try:
-            reply = get_reply(request)
+            if isinstance(get_reply, ChatProvider):
+                packet = get_reply.prepare(request)
+                request_id = reserve_request(attempt, request["step"], get_reply, limit)
+                if request_id is None:
+                    reason = "The workflow model call budget is exhausted."
+                    audit = {"step": request["step"], "status": "budget_exhausted", "error": reason,
+                             "model_calls": calls}
+                    write_json(attempt / "attempt.json", audit)
+                    print(reason, file=sys.stderr)
+                    return None, audit
+                started = monotonic()
+                reply = send_chat_request(packet, get_reply)
+            else:
+                reply = get_reply(request)
         except (OSError, ValueError) as error:
             reply = None
             call = {"status": "model_error", "error": str(error)}
-            attempted = isinstance(error, ModelRequestError)
-            retry_next = retry and index == 0 and attempted and error.retryable
+            if isinstance(error, ModelRequestError) and error.usage:
+                call.update(error.usage)
+            retry_next = retry and index == 0 and isinstance(error, ModelRequestError) and error.retryable
             print(f"Model step failed. {error}", file=sys.stderr)
         else:
-            call = {"source": reply.source, "model": reply.model}
-            attempted = True
+            call = {"status": "received", "source": reply.source, "model": reply.model, **(reply.usage or {})}
             retry_next = False
         call["reply_fetch_seconds"] = monotonic() - started
-        if attempted:
+        if request_id is not None:
+            call.update(provider=get_reply.name, model=get_reply.model)
+            with closing(sqlite3.connect(attempt.parent / "workflow.sqlite3")) as db, db:
+                db.execute("UPDATE model_requests SET result = ? WHERE id = ?", (json.dumps(call), request_id))
             calls.append(call)
-        audit = {"step": request["step"], **call}
-        if retry:
-            audit["model_calls"] = calls
+        audit = {"step": request["step"], **call, "model_calls": calls}
         write_json(attempt / "attempt.json", audit)
         if not retry_next:
             break

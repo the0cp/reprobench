@@ -63,9 +63,39 @@ reprobench workflow advance --job "$job" --step review   --response review.json 
 reprobench workflow status  --job "$job"
 ```
 
-If the environment supports Chat Completions, set `REPROBENCH_MODEL_API_KEY` and pass `--api-base` / `--model` to call the model automatically.
-
 To try the hosted demo, open **Actions → Synthetic measurement test → Run workflow** on the default branch. The baseline test fails on input `05`. Follow its summary to **Investigate measurement failure** and select the matching run number and attempt. Its artifact contains the HTML report, JSON, and replay ZIP.
+
+## Model providers and budgets
+
+For a Chat Completions endpoint that supports JSON responses, set the key in the calling process's environment. Add a profile to a trusted `~/.config/reprobench/providers.toml` file:
+
+```toml
+[gemini]
+api_base = "https://generativelanguage.googleapis.com/v1beta/openai/"
+model = "gemini-3.5-flash-lite"
+api_key_env = "REPROBENCH_MODEL_API_KEY"
+
+[other]
+api_base = "https://provider.example/v1"
+model = "your-model"
+api_key_env = "OTHER_API_KEY"
+```
+
+Add `--provider gemini` to `workflow ingest-github` to automate selection and review, or to `workflow advance` for one step. Use `--providers FILE` for a different file. For one-off calls use `--api-base URL --model NAME [--api-key-env VAR]`. Reprobench appends `/chat/completions`.
+
+New jobs allow four API requests by default. Set `--max-model-calls` at creation to cap all attempts across retries and resumes. With `--recover-model-errors`, automated intake retries temporary errors once within that limit, then falls back to the fixed rule or preserves the measurements without a review. Status and reports include request times and provider-reported tokens. Missing usage is unknown.
+
+The hosted demo uses the fixed rule by default. To enable model calls for the synthetic test, set the repository variables `REPROBENCH_API_BASE` and `REPROBENCH_MODEL` and the Actions secret `REPROBENCH_MODEL_API_KEY`. The demo allows two API requests.
+
+## Compare decisions offline
+
+Ingest the same failure twice with separate output directories, once with `--fixed-rule` and once with a model. Use the printed job paths:
+
+```sh
+reprobench workflow evaluate --pair "$fixed_job" "$model_job"
+```
+
+Repeat `--pair` for additional events. Each pair must share the initial evidence, actions, and experiment budget. The JSON shows selected actions, measured inputs, observations, time, and token usage. Fallbacks and requests for evidence are counted separately.
 
 ## Register a comparison
 

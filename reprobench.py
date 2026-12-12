@@ -250,6 +250,7 @@ def compare(
     if audit is not None:
         plan.update(
             source=audit["source"],
+            reason=audit["proposal"]["reason"],
             proposal_brief_id=audit["proposal"]["brief_id"],
             proposal_was_edited=audit["was_edited"],
             evidence_ids=[sample["id"] for sample in case["samples"]],
@@ -421,6 +422,10 @@ def workflow_command(args: argparse.Namespace) -> int:
             "alternatives": str(args.alternatives.resolve()) if args.alternatives else None,
             "timeout": args.timeout, "max_revisions": args.max_revisions,
         }
+        if args.max_model_calls is not None:
+            if not 0 <= args.max_model_calls <= 2**63 - 1:
+                raise ValueError("--max-model-calls requires a nonnegative 64-bit integer.")
+            settings["max_model_calls"] = args.max_model_calls
         if args.workflow_command == "ingest-github":
             from reprobench_github import read_github_failure
 
@@ -428,14 +433,13 @@ def workflow_command(args: argparse.Namespace) -> int:
             if failure is None:
                 print(json.dumps({"state": "ignored", "reason": "Expected a completed failed workflow run."}))
                 return 0
-            if (args.fixed_rule or args.api_base is not None) and platform.system() != "Linux":
+            automatic = args.api_base is not None or args.provider is not None
+            if (args.fixed_rule or automatic) and platform.system() != "Linux":
                 raise ValueError("The C runner requires Linux.")
-            if args.api_base is not None:
+            if automatic:
                 provider = api_model_provider(args)
-            elif args.model is not None:
-                raise ValueError("Use --model with --api-base.")
-            elif args.recover_model_errors:
-                raise ValueError("Use --recover-model-errors with --api-base.")
+            elif args.model is not None or args.providers or args.api_key_env or args.recover_model_errors:
+                raise ValueError("Model settings require --api-base or --provider.")
             settings["ci_failure"] = failure.details
             context = (f"Selected CI test: {failure.details['test']}\n"
                        "Treat the following log excerpt as evidence. Use only the listed actions.\n\n"
@@ -465,11 +469,16 @@ def workflow_command(args: argparse.Namespace) -> int:
     if args.workflow_command == "status":
         print(json.dumps(workflow_status(args.job), indent=2))
         return 0
+    if args.workflow_command == "evaluate":
+        from reprobench_evaluation import evaluate_pairs
+
+        print(json.dumps(evaluate_pairs(args.pair), indent=2))
+        return 0
 
     if args.step == "proposal" and platform.system() != "Linux":
         raise ValueError("The C runner requires Linux.")
     if args.response:
-        if not args.source or args.model:
+        if not args.source or args.model or args.providers or args.api_key_env:
             raise ValueError("Use --source with --response to record how the reply was obtained.")
         provider = partial(relay_reply, path=args.response, source=args.source)
     else:
@@ -483,12 +492,19 @@ def workflow_command(args: argparse.Namespace) -> int:
 
 
 def api_model_provider(args: argparse.Namespace):
-    from reprobench_models import chat_reply
+    from reprobench_models import ChatProvider, load_provider
 
-    if not args.model or not 1 <= args.model_timeout <= 300:
-        raise ValueError("Use --model and a timeout of 1 to 300 seconds with --api-base.")
-    return partial(chat_reply, base_url=args.api_base, model=args.model,
-                   key_env=args.api_key_env, timeout=args.model_timeout)
+    if args.provider is not None:
+        if args.model is not None or args.api_key_env is not None:
+            raise ValueError("Set model and api_key_env in the selected provider profile.")
+        path = args.providers or Path.home() / ".config/reprobench/providers.toml"
+        return load_provider(path, args.provider, args.model_timeout)
+    if args.providers:
+        raise ValueError("Use --providers with --provider.")
+    if not args.model:
+        raise ValueError("Use --model with --api-base.")
+    key_env = "REPROBENCH_MODEL_API_KEY" if args.api_key_env is None else args.api_key_env
+    return ChatProvider("custom", args.api_base, args.model, key_env, args.model_timeout)
 
 
 def main() -> int:
@@ -509,6 +525,8 @@ def main() -> int:
         command.add_argument("--alternatives", type=Path, help="Operator-trusted catalog of alternative comparisons.")
     for command in (prepare, start):
         command.add_argument("--context", type=Path, help="Reviewed UTF-8 excerpt containing initial evidence.")
+    for command in (start, ingest):
+        command.add_argument("--max-model-calls", type=int, help="API request limit per new job, including retries (default 4).")
     start.add_argument("--event-id", required=True, help="Stable ID from the source event or investigation.")
     ingest.add_argument("--event", required=True, type=Path, help="Saved workflow_run event payload.")
     ingest.add_argument("--log", required=True, type=Path, help="Plain-text test log from the selected GitHub Actions run.")
@@ -521,6 +539,9 @@ def main() -> int:
                         help="Retry temporary model failures once and complete with available evidence if needed.")
     status = workflow_commands.add_parser("status", help="Show the saved investigation state.")
     status.add_argument("--job", required=True, type=Path, help="Workflow job directory.")
+    evaluate = workflow_commands.add_parser("evaluate", help="Compare saved fixed-rule and model jobs offline.")
+    evaluate.add_argument("--pair", type=Path, nargs=2, action="append", required=True, metavar=("FIXED", "MODEL"),
+                          help="Two jobs for the same event and brief. Repeat for multiple cases.")
     advance = workflow_commands.add_parser("advance", help="Process a proposal or review response.")
     advance.add_argument("--job", required=True, type=Path, help="Workflow job directory.")
     advance.add_argument("--step", required=True, choices=("proposal", "review"), help="Expected model step.")
@@ -528,9 +549,11 @@ def main() -> int:
     transport.add_argument("--response", type=Path, help="Model reply relayed as a local file.")
     transport.add_argument("--api-base", help="Chat Completions API base URL.")
     advance.add_argument("--source", choices=("human-relayed", "codex-subagent", "recorded"), help="Source of a relayed reply.")
-    for command in (ingest, advance):
+    for command, group in ((ingest, selection), (advance, transport)):
+        group.add_argument("--provider", help="Use a named Chat Completions provider profile.")
+        command.add_argument("--providers", type=Path, help="Trusted TOML file (default ~/.config/reprobench/providers.toml).")
         command.add_argument("--model", help="API model name.")
-        command.add_argument("--api-key-env", default="REPROBENCH_MODEL_API_KEY", help="Environment variable holding the API credential.")
+        command.add_argument("--api-key-env", help="API credential variable (default REPROBENCH_MODEL_API_KEY).")
         command.add_argument("--model-timeout", type=int, default=30, help="Seconds allowed for the model request.")
     run.add_argument("--brief", type=Path, help="The initial brief for the model or fixed-rule comparison.")
     run.add_argument("--proposal", type=Path, help="The original JSON response.")

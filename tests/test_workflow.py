@@ -62,10 +62,12 @@ class WorkflowTests(unittest.TestCase):
                             "--case", str(self.template / "case.json"), "--output", str(self.jobs), "--simulated", *args)
 
     @contextmanager
-    def model_endpoint(self, respond):
+    def model_endpoint(self, respond, *, received=None, usage=None):
         class ModelEndpoint(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if received is not None:
+                    received.append((self.path, self.headers.get("Authorization"), body["model"]))
                 response = respond(json.loads(body["messages"][-1]["content"]))
                 if response is None:
                     return
@@ -74,7 +76,10 @@ class WorkflowTests(unittest.TestCase):
                 if status != 200:
                     self.end_headers()
                     return
-                reply = json.dumps({"choices": [{"message": {"content": json.dumps(answer)}}]}).encode()
+                envelope = {"choices": [{"message": {"content": json.dumps(answer)}}]}
+                if usage is not None:
+                    envelope["usage"] = usage
+                reply = json.dumps(envelope).encode()
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(reply)))
                 self.end_headers()
@@ -99,6 +104,7 @@ class WorkflowTests(unittest.TestCase):
                    b"AssertionError: 7 != 5 <marker>\r\nAuthorization: Bearer fixture-credential\r\n"
                    b"MODEL_API_KEY=fixture-secret ghp_fixture-token\r\n"
                    b"Token printed without a label github_pat_fixture-only\r\n"
+                   b"Unlabeled credentials AIza1234567890abcdefghijkl AQ.1234567890abcdefghijkl\r\n"
                    b"Trace at /home/fixture-user/test.py by fixture@example.com\r\n"
                    b'File "C:\\Users\\Fixture Display Name\\test.py"\r\n')
         (self.directory / "ci.log").write_bytes(raw_log)
@@ -116,7 +122,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("FAIL: test_measurement", brief["initial_context"])
         self.assertIn("AssertionError: 7 != 5", brief["initial_context"])
         private_values = ("Earlier job output", "fixture-credential", "fixture-secret", "ghp_fixture-token",
-                          "github_pat_fixture-only", "fixture-user", "fixture@example.com", "Fixture Display Name")
+                          "github_pat_fixture-only", "1234567890abcdefghijkl", "fixture-user", "fixture@example.com",
+                          "Fixture Display Name")
         for value in (*private_values, "example/measurements", "1" * 40):
             self.assertNotIn(value, request_text)
 
@@ -270,6 +277,239 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(requests[1]["feedback"]["observations"][0]["actual"], {"baseline": 7, "candidate": 5})
         job = Path(finished["job"])
         self.assertEqual(list(job.glob("attempt-*/execution/run-*")), [job / finished["run_bundle"]])
+
+    def test_provider_switch_uses_separate_keys_and_records_usage_in_the_bundle(self):
+        job = self.start()
+        config = self.directory / "providers.toml"
+        self.env["OTHER_FIXTURE_KEY"] = "other-synthetic-key"
+        received = []
+        usage = {"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14, "extra": FIXTURE_KEY}
+
+        def respond(packet):
+            if packet["step"] == "proposal":
+                return 200, {**proposal_for(packet["brief"]), "reason": "Test <offset>."}
+            return 200, {**review_for(packet["feedback"]), "conclusion": "Observed 7 < 9."}
+
+        with self.model_endpoint(respond, received=received, usage=usage) as api:
+            config.write_text(f"""
+[first]
+api_base = "{api[1]}/"
+model = "first-model"
+api_key_env = "{KEY_ENV}"
+[second]
+api_base = "{api[1]}/alternate"
+model = "other-model"
+api_key_env = "OTHER_FIXTURE_KEY"
+""")
+            for step, profile in (("proposal", "first"), ("review", "second")):
+                result = self.run_cli("advance", "--job", job, "--step", step, "--provider", profile,
+                                      "--providers", config)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.assertEqual(received, [("/v1/chat/completions", f"Bearer {FIXTURE_KEY}", "first-model"),
+                                    ("/v1/alternate/chat/completions", "Bearer other-synthetic-key", "other-model")])
+        status = self.status(job)
+        usage = status["model_usage"]
+        self.assertEqual(usage["calls"], 2)
+        self.assertEqual(usage["max_calls"], 4)
+        self.assertEqual([call["provider"] for call in usage["requests"]], ["first", "second"])
+        self.assertEqual((usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]), (22, 6, 28))
+        self.assertGreater(usage["reply_fetch_seconds"], 0)
+        bundle = job / status["run_bundle"]
+        html = (bundle / "report.html").read_text()
+        self.assertIn("Test &lt;offset&gt;", html)
+        self.assertIn("Observed 7 &lt; 9.", html)
+        self.assertIn("28 total tokens", html)
+        with ZipFile(bundle / "reproduction.zip") as archive:
+            report = json.loads(archive.read("report.json"))
+            self.assertEqual(report["model_usage"], usage)
+            self.assertEqual(report["model_review"]["source"], "chat-completions")
+        for path in job.rglob("*"):
+            if path.is_file():
+                content = path.read_bytes()
+                for secret in (FIXTURE_KEY, "other-synthetic-key", api[1]):
+                    self.assertNotIn(secret.encode(), content)
+
+    def test_provider_configuration_rejects_mixed_flags_credentials_and_unsafe_urls(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        config = self.directory / "providers.toml"
+        options = ("--provider", "example", "--providers", config)
+        config.write_text('[example]\napi_base="https://example.com/v1"\nmodel="a"\napi_key="private-value"')
+        result = self.ingest_github(*options)
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("private-value", result.stderr)
+        self.assertIn("api_key_env", result.stderr)
+        for url in ("http://example.com", "https://host.invalid/?key=private-value",
+                    "https://user:private-value@host.invalid", "https://example.com:bad"):
+            config.write_text(f'[example]\napi_base="{url}"\nmodel="a"\napi_key_env="{KEY_ENV}"')
+            result = self.ingest_github(*options)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn("private-value", result.stderr)
+        for extra in (("--api-base", "https://example.com"), ("--api-key-env", KEY_ENV), ("--model", "b"),
+                      ("--fixed-rule",), ("--provider", "unknown")):
+            result = self.ingest_github(*options, *extra)
+            self.assertEqual(result.returncode, 2)
+        self.assertFalse(self.jobs.exists())
+
+    def test_credential_echo_is_discarded_before_writing_a_response(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+
+        def respond(packet):
+            return 200, {**proposal_for(packet["brief"]), "reason": FIXTURE_KEY}
+
+        with self.model_endpoint(respond, usage={"total_tokens": 99}) as api:
+            result = self.ingest_github(*api, "--recover-model-errors")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = json.loads(result.stdout)
+        self.assertEqual(status["state"], "completed_without_review")
+        self.assertEqual(status["model_usage"]["total_tokens"], 99)
+        self.assertIsNone(status["model_usage"]["prompt_tokens"])
+        self.assertNotIn(FIXTURE_KEY, result.stderr + result.stdout)
+        job = Path(status["job"])
+        self.assertFalse((job / status["last_attempt"] / "response.json").exists())
+        self.assertNotIn(FIXTURE_KEY, (job / status["run_bundle"] / "report.json").read_text())
+
+    def test_model_call_budget_survives_reopening_and_does_not_block_file_replies(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        received = []
+        with self.model_endpoint(lambda packet: (503, None), received=received) as api:
+            failed = self.ingest_github(*api, "--max-model-calls", "1")
+            self.assertEqual(failed.returncode, 2)
+            job = Path(json.loads(failed.stdout)["job"])
+            exhausted = self.run_cli("advance", "--job", job, "--step", "proposal", *api)
+            self.assertEqual(exhausted.returncode, 2)
+            self.assertIn("budget is exhausted", exhausted.stderr)
+            self.assertEqual(self.ingest_github(*api, "--max-model-calls", "2").returncode, 2)
+            self.assertEqual(len(received), 1)
+        brief = json.loads((job / "proposal-request.json").read_text())["brief"]
+        response = self.directory / "answer.json"
+        response.write_text(json.dumps(proposal_for(brief)))
+        recorded = self.run_cli("advance", "--job", job, "--step", "proposal", "--response", response,
+                                "--source", "recorded")
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+        usage = self.status(job)["model_usage"]
+        self.assertEqual((usage["calls"], usage["max_calls"]), (1, 1))
+        self.assertIsNone(usage["total_tokens"])
+
+    def test_model_budget_bounds_retries_and_reviews(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        requests = []
+
+        def respond(packet):
+            requests.append(packet["step"])
+            if len(requests) == 1:
+                return 503, None
+            return 200, proposal_for(packet["brief"])
+
+        with self.model_endpoint(respond, usage={"prompt_tokens": False, "completion_tokens": -1}) as api:
+            for index, limit in enumerate((0, 1, 1), 1):
+                first = self.ingest_github(*api, "--recover-model-errors", "--max-model-calls", str(limit),
+                                           run_attempt=index)
+                self.assertEqual(first.returncode, 0, first.stderr)
+                status = json.loads(first.stdout)
+                self.assertEqual(status["state"], "completed_without_review")
+                self.assertEqual(status["model_usage"]["calls"], limit)
+                bundle = Path(status["job"]) / status["run_bundle"]
+                report = json.loads((bundle / "report.json").read_text())
+                self.assertIn("budget is exhausted", report["model_recovery"]["reason"])
+                self.assertEqual(report["model_recovery"]["action"], "review_unavailable" if index == 3 else "fixed_rule")
+                self.assertEqual(report["model_usage"], status["model_usage"])
+                if limit:
+                    self.assertIsNone(status["model_usage"]["prompt_tokens"])
+                    self.assertIsNone(status["model_usage"]["completion_tokens"])
+                    self.assertIsNone(status["model_usage"]["total_tokens"])
+                repeated = self.ingest_github(*api, "--recover-model-errors", run_attempt=index)
+                self.assertEqual(json.loads(repeated.stdout), status)
+        self.assertEqual(requests, ["proposal", "proposal"])
+
+    def test_evaluation_pairs_matched_evidence_and_separates_fallbacks_and_abstentions(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        answers = []
+
+        def respond(packet):
+            answers.append(packet["step"])
+            if len(answers) == 1:
+                return 200, {**proposal_for(packet["brief"]), "evidence_ids": ["affected"]}
+            if packet["step"] == "review":
+                return 200, {**review_for(packet["feedback"]), "evidence_ids": ["affected"]}
+            if len(answers) == 3:
+                return 429, None
+            return 200, {"brief_id": packet["brief"]["brief_id"], "action": "request_evidence",
+                         "evidence_ids": [], "changed_variable": None, "reason": "Check the input.", "possible_outcomes": []}
+
+        pairs = []
+        with self.model_endpoint(respond) as api:
+            for attempt in range(1, 4):
+                self.jobs = self.directory / "fixed"
+                fixed = self.ingest_github("--fixed-rule", run_attempt=attempt)
+                self.assertEqual(fixed.returncode, 0, fixed.stderr)
+                self.jobs = self.directory / "model"
+                selected = self.ingest_github(*api, "--recover-model-errors", run_attempt=attempt)
+                self.assertEqual(selected.returncode, int(attempt == 3), selected.stderr)
+                pairs.extend(["--pair", json.loads(fixed.stdout)["job"], json.loads(selected.stdout)["job"]])
+
+        result = self.run_cli("evaluate", *pairs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["case_count"], 3)
+        self.assertEqual(summary["model_comparisons"], 1)
+        self.assertEqual(summary["fallbacks"], 1)
+        self.assertEqual(summary["evidence_requests"], 1)
+        first, second, third = summary["cases"]
+        self.assertEqual(first["input_count"], 2)
+        self.assertEqual(first["fixed"]["measured_inputs"], 2)
+        self.assertEqual(first["model"]["measured_inputs"], 1)
+        self.assertEqual(first["model"]["observations"][0]["actual"], {"baseline": 7, "candidate": 5})
+        self.assertEqual(first["model"]["model_calls"], 2)
+        self.assertTrue(second["model"]["fallback"])
+        self.assertEqual(second["model"]["source"], "Fixed rule")
+        self.assertIsNone(third["model"]["execution_seconds"])
+        self.assertEqual(third["model"]["measured_inputs"], 0)
+
+        for bad_pair in ((pairs[1], pairs[5]), (pairs[2], pairs[1]), (pairs[1], pairs[1])):
+            self.assertEqual(self.run_cli("evaluate", "--pair", *bad_pair).returncode, 2)
+        self.assertEqual(self.run_cli("evaluate", *pairs, *pairs[:3]).returncode, 2)
+        self.jobs = self.directory / "other-budget"
+        different = self.ingest_github("--fixed-rule", "--timeout", "9")
+        mismatched = self.run_cli("evaluate", "--pair", json.loads(different.stdout)["job"], pairs[2])
+        self.assertEqual(mismatched.returncode, 2)
+        self.assertIn("experiment budget", mismatched.stderr)
+
+    def test_named_provider_can_choose_an_alternative_for_offline_evaluation(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        catalog = self.directory / "catalog.json"
+        catalog.write_text(json.dumps({"compare_profile": {
+            "template": "profile", "case": "profile/case.json", "description": "Compare execution profiles.",
+        }}))
+        profile = self.directory / "profile"
+        create_case(profile)
+        registry = json.loads((profile / "registry.json").read_text())
+        registry["changed_variable"] = "execution_profile"
+        (profile / "registry.json").write_text(json.dumps(registry))
+        fixed = self.ingest_github("--fixed-rule", "--alternatives", catalog)
+        self.assertEqual(fixed.returncode, 0, fixed.stderr)
+
+        def respond(packet):
+            if packet["step"] == "review":
+                return 200, review_for(packet["feedback"])
+            return 200, {**proposal_for(packet["brief"]), "action": "compare_profile",
+                         "changed_variable": "execution_profile"}
+
+        self.jobs = self.directory / "model"
+        config = self.directory / "providers.toml"
+        with self.model_endpoint(respond) as api:
+            config.write_text(f'[fixture]\napi_base="{api[1]}"\nmodel="test"\napi_key_env="{KEY_ENV}"')
+            model = self.ingest_github("--provider", "fixture", "--providers", config, "--alternatives", catalog)
+            self.assertEqual(model.returncode, 0, model.stderr)
+
+        result = self.run_cli("evaluate", "--pair", json.loads(fixed.stdout)["job"], json.loads(model.stdout)["job"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["different_actions"], 1)
+        case = summary["cases"][0]
+        self.assertEqual(case["model"]["action"], "compare_profile")
+        self.assertEqual(case["model"]["models"][0]["provider"], "fixture")
+        self.assertEqual(case["fixed"]["action"], "compare_revisions")
 
     def test_github_model_recovery_retries_timeout_and_runs_the_fixed_rule_once(self):
         (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)

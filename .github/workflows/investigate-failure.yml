@@ -31,19 +31,32 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           name: measurement-log-${{ github.event.workflow_run.run_attempt }}-${{ hashFiles('tests/synthetic_case.py', 'tests/synthetic_failure.py') }}
           path: ${{ runner.temp }}/intake
+      - name: Prepare the trusted comparison
+        run: python3 -B tests/synthetic_case.py "$RUNNER_TEMP/reprobench/input"
       - name: Investigate with the registered fixture
         id: compare
         shell: bash
+        env:
+          API_BASE: ${{ vars.REPROBENCH_API_BASE }}
+          MODEL: ${{ vars.REPROBENCH_MODEL }}
+          REPROBENCH_MODEL_API_KEY: ${{ vars.REPROBENCH_API_BASE && vars.REPROBENCH_MODEL && secrets.REPROBENCH_MODEL_API_KEY || '' }}
         run: |
           scratch="$RUNNER_TEMP/reprobench"
-          python3 -B tests/synthetic_case.py "$scratch/input"
+          selection=(--fixed-rule)
+          if [[ -n "$API_BASE" || -n "$MODEL" ]]; then
+            if [[ -z "$API_BASE" || -z "$MODEL" || -z "$REPROBENCH_MODEL_API_KEY" ]]; then
+              echo "Set both model variables and the API key secret to enable model selection." >&2
+              exit 2
+            fi
+            selection=(--api-base "$API_BASE" --model "$MODEL" --max-model-calls 2 --recover-model-errors)
+          fi
           result=0
-          python3 -B -m reprobench workflow ingest-github --fixed-rule \
+          python3 -B -m reprobench workflow ingest-github "${selection[@]}" \
             --event "$GITHUB_EVENT_PATH" --log "$RUNNER_TEMP/intake/measurement.log" \
             --test test_measurement --template "$scratch/input" \
             --case "$scratch/input/case.json" --output "$scratch/jobs" > "$scratch/status.json" || result=$?
-          cat "$scratch/status.json"
-          jq -er 'select(.run_bundle) | "bundle=\(.job)/\(.run_bundle)"' "$scratch/status.json" >> "$GITHUB_OUTPUT"
+          jq '{state, event_id, calls: .model_usage.calls, tokens: .model_usage.total_tokens}' "$scratch/status.json"
+          jq -r 'select(.run_bundle) | "bundle=\(.job)/\(.run_bundle)"' "$scratch/status.json" >> "$GITHUB_OUTPUT"
           exit "$result"
       - name: Publish the measured report and replay bundle
         id: report

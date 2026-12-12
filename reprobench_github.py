@@ -13,7 +13,7 @@ FAILURE = re.compile(r"\b(?:fail(?:ed|ure)?|error)\b", re.IGNORECASE)
 SECRET_LINE = re.compile(
     r'''(?i)::add-mask::.*|\b(?:authorization|proxy-authorization|[\w.-]*(?:token|api[_-]?key|secret|password|passwd))["']?\s*[:=].*'''
 )
-SECRET_VALUE = re.compile(r"\b(?:gh[oprsu]_|github_pat_|sk-)[\w-]+|(?<=://)[^\s/@]+:[^\s/@]+@")
+SECRET_VALUE = re.compile(r"\b(?:gh[oprsu]_|github_pat_|sk-)[\w-]+|\b(?:AIza|AQ\.)[\w-]{20,}|(?<=://)[^\s/@]+:[^\s/@]+@")
 HOME_PATH = r"(?:/(?:home|Users)/|/mnt/[a-z]/Users/|[a-z]:[\\/]Users[\\/])"
 IDENTIFIER = re.compile(
     r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|"

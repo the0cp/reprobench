@@ -54,9 +54,11 @@ def read_result(job: Path, workflow: sqlite3.Row, brief: dict) -> dict:
     usage = model_usage(job, workflow) or {}
     result = {
         "state": workflow["state"], "model_calls": usage.get("calls"), "total_tokens": usage.get("total_tokens"),
-        "models": [{"step": call["step"], "provider": call["provider"], "model": call["model"]}
+        "models": [{"step": call["step"], "provider": call["provider"], "model": call["model"],
+                    "ttft_seconds": call.get("ttft_seconds"), "timeout_phase": call.get("timeout_phase")}
                    for call in usage.get("requests", [])],
         "model_seconds": usage.get("reply_fetch_seconds"), "execution_seconds": None,
+        "backoff_seconds": usage.get("backoff_seconds"), "skipped": usage.get("skipped", []),
         "outcome": None, "observations": [], "measured_inputs": 0,
     }
     if not workflow["run_bundle"]:

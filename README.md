@@ -83,7 +83,15 @@ api_key_env = "OTHER_API_KEY"
 
 Add `--provider gemini` to `workflow ingest-github` to automate selection and review, or to `workflow advance` for one step. Use `--providers FILE` for a different file. For one-off calls use `--api-base URL --model NAME [--api-key-env VAR]`. Reprobench appends `/chat/completions`.
 
-New jobs allow four API requests by default. Set `--max-model-calls` at creation to cap all attempts across retries and resumes. With `--recover-model-errors`, automated intake retries temporary errors once within that limit, then falls back to the fixed rule or preserves the measurements without a review. Status and reports include request times and provider-reported tokens. Missing usage is unknown.
+New jobs allow four API requests by default. Set `--max-model-calls` at creation to cap attempts across retries and resumes. With `--recover-model-errors`, automated intake retries eligible failures once per step, then falls back to the fixed rule or keeps the measurements without a review. Set `--model-retries 0` to skip retries or choose up to four. The random wait before each retry ranges from zero to 0.25, 0.5, 1 or 2 seconds respectively.
+
+`--model-timeout 30` limits each attempt from startup through the complete response. For providers supporting Chat Completions SSE with usage reporting, add `--stream --ttft-timeout 10 --idle-timeout 5`. These values are the defaults in seconds. The earliest deadline wins.
+
+TTFT measures time to the first nonblank content received by the client. Further nonblank content resets only the idle timer. Heartbeats and role updates do neither. A stream must finish with `stop` and `[DONE]` before validation. Responses are limited to 1 MiB. Check `model_usage.requests` for timings and the timeout phase (`ttft`, `idle`, or `request`).
+
+Jobs sharing a local output directory, API base and model share four in-flight slots. Three consecutive transient failures open the circuit for 30 seconds. HTTP 429 is never retried immediately. A positive `Retry-After` on 429 or 503 opens the circuit for the requested delay, capped at one day. After cooldown, one request probes recovery.
+
+Busy or unavailable providers trigger local fallback with recovery enabled. Otherwise the step stays pending. Check `model_usage.skipped` for local rejections, which spend no API calls. Reports separate backoff from request time and show unknown token usage when the provider omits it. Coordination uses `.reprobench-providers.sqlite3` in the output directory and does not span independent CI runners.
 
 The hosted demo uses the fixed rule by default. To enable model calls for the synthetic test, set the repository variables `REPROBENCH_API_BASE` and `REPROBENCH_MODEL` and the Actions secret `REPROBENCH_MODEL_API_KEY`. The demo allows two API requests.
 

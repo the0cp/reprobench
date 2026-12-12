@@ -130,7 +130,7 @@ def render_report(report: dict) -> str:
     {needed}
   </section>
   {execution_section(report)}
-  {usage_section(usage) if usage and usage['calls'] else ''}
+  {usage_section(usage) if usage and (usage['calls'] or usage.get('skipped')) else ''}
   {recovery_section(recovery) if recovery else ''}
   <section aria-labelledby="plan-heading">
     <h2 id="plan-heading">Evidence and plan</h2>
@@ -159,20 +159,35 @@ def usage_section(usage: dict) -> str:
     for call in usage["requests"]:
         seconds = call.get("reply_fetch_seconds")
         duration = f"{seconds:.3f} s" if seconds is not None else "Unknown"
+        first = call.get("ttft_seconds")
+        ttft = f"{first:.3f} s" if first is not None else "Unknown"
+        if call.get("stream") is False:
+            ttft = "N/A"
+        result = text(call.get("error", call["status"]))
+        if call.get("probe"):
+            result = "Recovery probe · " + result
+        if call.get("circuit_open_seconds"):
+            result += f" Circuit opened for {text(call['circuit_open_seconds'])} s."
         rows.append(f"""<tr><td>{text(call['step'])}</td>
           <td>{text(call['provider'])} · {text(call['model'])}</td>
-          <td>{text(call.get('error', call['status']))}</td><td>{duration}</td>
+          <td>{result}</td><td>{ttft}</td><td>{duration}</td>
           <td class="number">{text(call.get('prompt_tokens', 'Unknown'))}</td>
           <td class="number">{text(call.get('completion_tokens', 'Unknown'))}</td>
           <td class="number">{text(call.get('total_tokens', 'Unknown'))}</td></tr>""")
     limit = f" of {usage['max_calls']}" if usage["max_calls"] is not None else ""
     tokens = usage["total_tokens"]
     token_label = f"{tokens} total tokens" if tokens is not None else "Total token usage unknown"
+    for item in usage.get("skipped", []):
+        rows.append(f"""<tr><td>{text(item['step'])}</td>
+          <td>{text(item['provider'])} · {text(item['model'])}</td>
+          <td colspan="6">Skipped locally. {text(item['reason'])}</td></tr>""")
+    backoff = usage.get("backoff_seconds", 0)
+    waiting = f" · {backoff:.3f} s retry backoff" if backoff else ""
     return f"""<section aria-labelledby="usage-heading">
       <h2 id="usage-heading">Model requests</h2>
-      <p>{text(usage['calls'])}{text(limit)} calls · {text(token_label)}</p>
+      <p>{text(usage['calls'])}{text(limit)} calls · {text(token_label)}{waiting}</p>
       <div class="table-wrap"><table>
-        <thead><tr><th>Step</th><th>Provider and model</th><th>Result</th><th>Time</th>
+        <thead><tr><th>Step</th><th>Provider and model</th><th>Result</th><th>TTFT</th><th>Elapsed</th>
           <th class="number">Input</th><th class="number">Output</th><th class="number">Total</th></tr></thead>
         <tbody>{''.join(rows)}</tbody>
       </table></div>

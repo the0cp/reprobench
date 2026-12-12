@@ -10,6 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import sleep
 import unittest
 from zipfile import ZipFile
 
@@ -62,18 +63,29 @@ class WorkflowTests(unittest.TestCase):
                             "--case", str(self.template / "case.json"), "--output", str(self.jobs), "--simulated", *args)
 
     @contextmanager
-    def model_endpoint(self, respond, *, received=None, usage=None):
+    def model_endpoint(self, respond, *, received=None, usage=None, raw=False, retry_after=None):
         class ModelEndpoint(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 if received is not None:
                     received.append((self.path, self.headers.get("Authorization"), body["model"]))
+                if raw:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream" if body.get("stream") else "application/json")
+                    self.end_headers()
+                    try:
+                        respond(body, self.wfile)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass  # The client cancels slow responses.
+                    return
                 response = respond(json.loads(body["messages"][-1]["content"]))
                 if response is None:
                     return
                 status, answer = response
                 self.send_response(status)
                 if status != 200:
+                    if retry_after is not None:
+                        self.send_header("Retry-After", retry_after)
                     self.end_headers()
                     return
                 envelope = {"choices": [{"message": {"content": json.dumps(answer)}}]}
@@ -511,6 +523,236 @@ api_key_env = "OTHER_FIXTURE_KEY"
         self.assertEqual(case["model"]["models"][0]["provider"], "fixture")
         self.assertEqual(case["fixed"]["action"], "compare_revisions")
 
+    def test_provider_failures_stop_retries_and_skip_new_jobs_without_spending_calls(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        received = []
+        with self.model_endpoint(lambda _: (503, None), received=received) as api:
+            options = (*api, "--recover-model-errors", "--model-retries", "4", "--max-model-calls", "5")
+            result = self.ingest_github(*options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            usage = json.loads(result.stdout)["model_usage"]
+            self.assertEqual(usage["calls"], 3)
+            self.assertGreater(usage["backoff_seconds"], 0)
+            self.assertEqual(usage["requests"][-1]["circuit_open_seconds"], 30)
+
+            skipped = self.ingest_github(*options, run_attempt=2)
+            self.assertEqual(skipped.returncode, 0, skipped.stderr)
+            status = json.loads(skipped.stdout)
+            self.assertEqual(status["state"], "completed_without_review")
+            self.assertEqual(status["model_usage"]["calls"], 0)
+            self.assertEqual(status["model_usage"]["skipped"][0]["status"], "circuit_open")
+            repeated = self.ingest_github(*options, run_attempt=2)
+            self.assertEqual(json.loads(repeated.stdout), status)
+        self.assertEqual(len(received), 3)
+        bundle = Path(status["job"]) / status["run_bundle"]
+        report = json.loads((bundle / "report.json").read_text())
+        self.assertEqual(report["model_recovery"]["action"], "fixed_rule")
+        self.assertEqual(report["model_recovery"]["model_calls"], 0)
+        self.assertEqual(report["outcome"], "matched")
+        self.assertIn("Skipped locally", (bundle / "report.html").read_text())
+        self.assertNotIn(api[1], json.dumps(report))
+
+    def test_provider_retry_after_applies_to_other_jobs_and_allows_another_model(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        received = []
+        with self.model_endpoint(lambda _: (429, None), received=received, retry_after="120") as api:
+            first = self.ingest_github(*api, "--recover-model-errors")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            call, = json.loads(first.stdout)["model_usage"]["requests"]
+            self.assertEqual(call["http_status"], 429)
+            self.assertEqual(call["retry_after_seconds"], 120)
+            self.assertEqual(call["circuit_open_seconds"], 120)
+            pending = self.ingest_github(*api, run_attempt=2)
+            self.assertEqual(pending.returncode, 2)
+            status = json.loads(pending.stdout)
+            self.assertEqual(status["state"], "awaiting_proposal")
+            self.assertEqual(status["model_usage"]["calls"], 0)
+            self.assertEqual(status["model_usage"]["skipped"][0]["status"], "circuit_open")
+            other = self.ingest_github(*api[:3], "other-model", *api[4:], "--recover-model-errors", run_attempt=2)
+            self.assertEqual(other.returncode, 0, other.stderr)
+            self.assertEqual(json.loads(other.stdout)["model_usage"]["calls"], 1)
+        self.assertEqual([r[2] for r in received], ["fixture-model", "other-model"])
+
+    def test_provider_retry_limit_can_disable_retries_without_disabling_recovery(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        received = []
+        with self.model_endpoint(lambda _: (503, None), received=received, retry_after="invalid") as api:
+            invalid = self.ingest_github(*api, "--model-retries", "1")
+            self.assertEqual(invalid.returncode, 2)
+            self.assertIn("--recover-model-errors", invalid.stderr)
+            result = self.ingest_github(*api, "--recover-model-errors", "--model-retries", "0")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            state = json.loads(result.stdout)
+            self.assertEqual(state["state"], "completed_without_review")
+            self.assertEqual(state["model_usage"]["backoff_seconds"], 0)
+            self.assertNotIn("retry_after_seconds", state["model_usage"]["requests"][0])
+        self.assertEqual(len(received), 1)
+
+    def test_streaming_provider_records_first_content_and_usage_for_both_steps(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        requests = []
+
+        def respond(body, output):
+            requests.append(body)
+            packet = json.loads(body["messages"][-1]["content"])
+            answer = proposal_for(packet["brief"]) if packet["step"] == "proposal" else review_for(packet["feedback"])
+            reply = json.dumps(answer)
+            output.write(b': connected\r\n\r\ndata: {"choices":\r\ndata: [{"delta":{"role":"assistant"}}]}\r\n\r\n')
+            output.write(delta_event(reply[:10]))
+            output.write(delta_event(reply[10:], finish="stop"))
+            output.write(b'data: {"choices":[],"usage":{"total_tokens":17,"prompt_tokens":false}}\n\n')
+            output.write(b"data: [DONE]\n\n")
+
+        with self.model_endpoint(respond, raw=True) as api:
+            config = self.directory / "providers.toml"
+            config.write_text(f'[fixture]\napi_base="{api[1]}"\nmodel="local"\napi_key_env="{KEY_ENV}"')
+            result = self.ingest_github("--provider", "fixture", "--providers", config, "--stream")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = json.loads(result.stdout)
+        self.assertEqual(status["state"], "completed")
+        self.assertEqual(len(requests), 2)
+        for body in requests:
+            self.assertTrue(body["stream"])
+            self.assertTrue(body["stream_options"]["include_usage"])
+        usage = status["model_usage"]
+        self.assertEqual(usage["total_tokens"], 34)
+        self.assertIsNone(usage["prompt_tokens"])
+        bundle = Path(status["job"]) / status["run_bundle"]
+        self.assertEqual(json.loads((bundle / "report.json").read_text())["model_usage"], usage)
+        html = (bundle / "report.html").read_text()
+        self.assertIn("TTFT", html)
+        for call in usage["requests"]:
+            self.assertTrue(call["stream"])
+            self.assertEqual(call["timeout_seconds"], 30)
+            self.assertEqual(call["ttft_timeout_seconds"], 10)
+            self.assertEqual(call["idle_timeout_seconds"], 5)
+            self.assertGreater(call["ttft_seconds"], 0)
+            self.assertLess(call["ttft_seconds"], call["reply_fetch_seconds"])
+            self.assertIn(f"{call['ttft_seconds']:.3f} s", html)
+
+    def test_rpc_deadlines_bound_trickles_heartbeats_idle_and_continuous_content(self):
+        job = self.start()
+        heartbeat = b": keepalive\n\n" + delta_event(" \t")
+        cases = [
+            (False, b"", b" ", "request"),
+            (True, b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n', heartbeat, "ttft"),
+            (True, delta_event("{"), heartbeat, "idle"),
+            (True, delta_event("{"), delta_event("x"), "request"),
+        ]
+        for streaming, initial, tick, phase in cases:
+            closed = Event()
+
+            def trickle(body, output):
+                output.write(initial)
+                try:
+                    for _ in range(14):
+                        output.write(tick)
+                        sleep(0.2)
+                except (BrokenPipeError, ConnectionResetError):
+                    closed.set()
+
+            with self.subTest(phase=phase, stream=streaming), self.model_endpoint(trickle, raw=True) as api:
+                flags = ("--stream", "--ttft-timeout", "1", "--idle-timeout", "1") if streaming else ()
+                result = self.run_cli("advance", "--job", job, "--step", "proposal", *api, *flags,
+                                      "--model-timeout", "1" if phase == "request" else "5")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                status = json.loads(result.stdout)
+                self.assertEqual(status["state"], "awaiting_proposal")
+                call = status["model_usage"]["requests"][-1]
+                self.assertEqual(call["timeout_phase"], phase)
+                self.assertEqual(call["ttft_seconds"] is not None, streaming and phase != "ttft")
+                self.assertLess(call["reply_fetch_seconds"], 2.5)
+                self.assertTrue(closed.wait(2), "The transport stayed open after the deadline")
+        self.assertFalse(list(job.glob("attempt-*/response.json")))
+        self.assertFalse(list(job.glob("attempt-*/execution/run-*")))
+
+    def test_streaming_timeout_retry_preserves_measurements_and_charges_each_attempt(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        steps = []
+        release = Event()
+
+        def respond(body, output):
+            packet = json.loads(body["messages"][-1]["content"])
+            steps.append(packet["step"])
+            if packet["step"] == "proposal":
+                output.write(delta_event(json.dumps(proposal_for(packet["brief"])), finish="stop"))
+                output.write(b"data: [DONE]\n\n")
+                return
+            if len(steps) == 2:
+                output.write(delta_event(json.dumps(review_for(packet["feedback"]))))
+                output.write(b'data: {"choices":[],"usage":{"total_tokens":9}}\n\n')
+            release.wait(6)
+
+        with self.model_endpoint(respond, raw=True) as api:
+            try:
+                result = self.ingest_github(*api, "--stream", "--recover-model-errors", "--max-model-calls", "3",
+                                            "--ttft-timeout", "1", "--idle-timeout", "1")
+            finally:
+                release.set()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(steps, ["proposal", "review", "review"])
+        status = json.loads(result.stdout)
+        self.assertEqual(status["state"], "completed_without_review")
+        usage = status["model_usage"]
+        self.assertEqual(usage["calls"], 3)
+        self.assertIsNone(usage["total_tokens"])
+        proposal, first, retry = usage["requests"]
+        self.assertEqual(proposal["status"], "received")
+        self.assertEqual(first["timeout_phase"], "idle")
+        self.assertEqual(first["total_tokens"], 9)
+        self.assertGreater(first["ttft_seconds"], 0)
+        self.assertEqual(retry["timeout_phase"], "ttft")
+        self.assertIsNone(retry["ttft_seconds"])
+        job = Path(status["job"])
+        bundle = job / status["run_bundle"]
+        self.assertEqual(list(job.glob("attempt-*/execution/run-*")), [bundle])
+        with ZipFile(bundle / "reproduction.zip") as archive:
+            report = json.loads(archive.read("report.json"))
+        self.assertEqual(report["model_usage"], usage)
+        self.assertEqual(report["outcome"], "matched")
+        self.assertEqual(report["model_recovery"]["action"], "review_unavailable")
+        self.assertNotIn("model_review", report)
+
+    def test_streaming_rejects_incomplete_or_unsafe_replies_before_execution(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        for attempt, mode in enumerate(("eof", "missing_stop", "length", "error", "credential"), start=1):
+            def respond(body, output):
+                brief = json.loads(body["messages"][-1]["content"])["brief"]
+                answer = json.dumps(proposal_for(brief))
+                if mode == "credential":
+                    output.write(delta_event(FIXTURE_KEY[:5]))
+                    answer = FIXTURE_KEY[5:]
+                finish = {"length": "length", "missing_stop": None}.get(mode, "stop")
+                output.write(delta_event(answer, finish=finish))
+                if mode == "error":
+                    output.write(b'data: {"error":{"message":"private failure"}}\n\n')
+                if mode != "eof":
+                    output.write(b"data: [DONE]\n\n")
+
+            with self.subTest(mode=mode), self.model_endpoint(respond, raw=True) as api:
+                result = self.ingest_github(*api, "--stream", "--recover-model-errors", run_attempt=attempt)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                status = json.loads(result.stdout)
+                self.assertEqual(status["model_usage"]["calls"], 1)
+                self.assertEqual(status["state"], "completed_without_review")
+                job = Path(status["job"])
+                self.assertFalse(list(job.glob("attempt-*/response.json")))
+                report = json.loads((job / status["run_bundle"] / "report.json").read_text())
+                self.assertEqual(report["model_recovery"]["action"], "fixed_rule")
+                self.assertEqual(report["outcome"], "matched")
+                self.assertNotIn("private failure", result.stderr + json.dumps(report))
+                self.assertNotIn(FIXTURE_KEY, result.stderr + json.dumps(report))
+
+    def test_streaming_options_require_an_api_and_positive_limits(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        api = ("--api-base", "http://127.0.0.1", "--model", "fixture")
+        for flags in (("--fixed-rule", "--stream"), (*api, "--ttft-timeout", "1"),
+                      (*api, "--stream", "--idle-timeout", "0"), (*api, "--stream", "--ttft-timeout", "301")):
+            result = self.ingest_github(*flags)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("stream", result.stderr.lower())
+        self.assertFalse(self.jobs.exists())
+
     def test_github_model_recovery_retries_timeout_and_runs_the_fixed_rule_once(self):
         (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
         requests = []
@@ -801,6 +1043,11 @@ api_key_env = "OTHER_FIXTURE_KEY"
         self.assertEqual(connections, [("model.invalid:443", None)])
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(self.status(job)["state"], "awaiting_proposal")
+
+
+def delta_event(content, *, finish=None):
+    choice = {"index": 0, "delta": {"content": content}, "finish_reason": finish}
+    return f'data: {json.dumps({"choices": [choice]})}\n\n'.encode()
 
 
 def proposal_for(brief):

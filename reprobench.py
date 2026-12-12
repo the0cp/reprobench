@@ -413,6 +413,11 @@ def workflow_command(args: argparse.Namespace) -> int:
     from reprobench_models import relay_reply
     from reprobench_workflow import advance_workflow, run_fixed_rule, start_workflow, workflow_status
 
+    if args.workflow_command in ("ingest-github", "advance"):
+        if args.stream and args.api_base is None and args.provider is None:
+            raise ValueError("Use --stream with --api-base or --provider.")
+        if not args.stream and (args.ttft_timeout is not None or args.idle_timeout is not None):
+            raise ValueError("Use --ttft-timeout and --idle-timeout with --stream.")
     if args.workflow_command in ("start", "ingest-github"):
         if not 1 <= args.timeout <= 300:
             raise ValueError("--timeout must be between 1 and 300 seconds.")
@@ -434,6 +439,8 @@ def workflow_command(args: argparse.Namespace) -> int:
                 print(json.dumps({"state": "ignored", "reason": "Expected a completed failed workflow run."}))
                 return 0
             automatic = args.api_base is not None or args.provider is not None
+            if args.model_retries is not None and not args.recover_model_errors:
+                raise ValueError("Use --model-retries with --recover-model-errors.")
             if (args.fixed_rule or automatic) and platform.system() != "Linux":
                 raise ValueError("The C runner requires Linux.")
             if automatic:
@@ -460,6 +467,7 @@ def workflow_command(args: argparse.Namespace) -> int:
                     result = advance_workflow(
                         job, step, provider, compare, record_run_review, if_waiting=True,
                         recover_model_errors=args.recover_model_errors,
+                        model_retries=args.model_retries if args.model_retries is not None else 1,
                     )
                     code = max(code, result)
                     if result > 1:
@@ -492,19 +500,23 @@ def workflow_command(args: argparse.Namespace) -> int:
 
 
 def api_model_provider(args: argparse.Namespace):
-    from reprobench_models import ChatProvider, load_provider
+    from reprobench_models import ChatProvider, StreamTimeouts, load_provider
 
+    stream = None
+    if args.stream:
+        stream = StreamTimeouts(args.ttft_timeout if args.ttft_timeout is not None else StreamTimeouts.ttft,
+                                args.idle_timeout if args.idle_timeout is not None else StreamTimeouts.idle)
     if args.provider is not None:
         if args.model is not None or args.api_key_env is not None:
             raise ValueError("Set model and api_key_env in the selected provider profile.")
         path = args.providers or Path.home() / ".config/reprobench/providers.toml"
-        return load_provider(path, args.provider, args.model_timeout)
+        return load_provider(path, args.provider, args.model_timeout, stream)
     if args.providers:
         raise ValueError("Use --providers with --provider.")
     if not args.model:
         raise ValueError("Use --model with --api-base.")
     key_env = "REPROBENCH_MODEL_API_KEY" if args.api_key_env is None else args.api_key_env
-    return ChatProvider("custom", args.api_base, args.model, key_env, args.model_timeout)
+    return ChatProvider("custom", args.api_base, args.model, key_env, args.model_timeout, stream)
 
 
 def main() -> int:
@@ -536,7 +548,9 @@ def main() -> int:
     selection.add_argument("--fixed-rule", action="store_true", help="Run the registered comparison without a model.")
     selection.add_argument("--api-base", help="Automatically process pending model steps at this Chat Completions API base URL.")
     ingest.add_argument("--recover-model-errors", action="store_true",
-                        help="Retry temporary model failures once and complete with available evidence if needed.")
+                        help="Retry temporary failures and complete with available evidence if needed.")
+    ingest.add_argument("--model-retries", type=int, choices=range(5),
+                        help="Retries per step with --recover-model-errors, within the job call budget (default 1).")
     status = workflow_commands.add_parser("status", help="Show the saved investigation state.")
     status.add_argument("--job", required=True, type=Path, help="Workflow job directory.")
     evaluate = workflow_commands.add_parser("evaluate", help="Compare saved fixed-rule and model jobs offline.")
@@ -554,7 +568,10 @@ def main() -> int:
         command.add_argument("--providers", type=Path, help="Trusted TOML file (default ~/.config/reprobench/providers.toml).")
         command.add_argument("--model", help="API model name.")
         command.add_argument("--api-key-env", help="API credential variable (default REPROBENCH_MODEL_API_KEY).")
-        command.add_argument("--model-timeout", type=int, default=30, help="Seconds allowed for the model request.")
+        command.add_argument("--model-timeout", type=int, default=30, help="Total seconds per API attempt (default 30).")
+        command.add_argument("--stream", action="store_true", help="Request Chat Completions server-sent events.")
+        command.add_argument("--ttft-timeout", type=int, help="Seconds to first nonblank stream content (default 10).")
+        command.add_argument("--idle-timeout", type=int, help="Seconds between nonblank stream updates (default 5).")
     run.add_argument("--brief", type=Path, help="The initial brief for the model or fixed-rule comparison.")
     run.add_argument("--proposal", type=Path, help="The original JSON response.")
     run.add_argument("--edited-proposal", type=Path, help="A human-edited JSON response to review in its place.")

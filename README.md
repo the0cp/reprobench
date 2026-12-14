@@ -65,6 +65,20 @@ reprobench workflow status  --job "$job"
 
 To try the hosted demo, open **Actions → Synthetic measurement test → Run workflow** on the default branch. The baseline test fails on input `05`. Follow its summary to **Investigate measurement failure** and select the matching run number and attempt. Its artifact contains the HTML report, JSON, and replay ZIP.
 
+## Recover a stopped worker
+
+Run `reprobench workflow status --job "$job"` on the same Linux host. A running step shows the worker status and its last heartbeat. If the worker is `lost`, run:
+
+```sh
+reprobench workflow recover --job "$job"
+```
+
+The local worker holds an exclusive file lock until it exits. A delayed heartbeat cannot transfer ownership. Repeating intake with `--fixed-rule` or `--recover-model-errors` also checks for lost workers. For older jobs marked `untracked`, stop any older workers before manual recovery.
+
+Recovery never contacts a model. It validates a saved reply or uses the original fallback policy. A request with no recorded outcome stays charged as `unknown`. If the step returns to manual processing, use `workflow advance` to resume it explicitly.
+
+If no comparison started, recovery can start the registered comparison. Once a run exists, recovery reuses it. An interrupted revision stays unconfirmed, with earlier measurements preserved in the report. An interrupted comparison exits with code 130.
+
 ## Model providers and budgets
 
 For a Chat Completions endpoint that supports JSON responses, set the key in the calling process's environment. Add a profile to a trusted `~/.config/reprobench/providers.toml` file:

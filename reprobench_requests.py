@@ -113,4 +113,19 @@ def finish_request(job: Path, reservation: Reservation, call: dict) -> None:
                 failures = 0
             db.execute("UPDATE shared.circuits SET failures = ?, reopen_at = ?, generation = ? WHERE pool = ?",
                        (failures, reopen_at, generation, reservation.pool))
-        db.execute("UPDATE model_requests SET result = ? WHERE id = ?", (json.dumps(call), reservation.request_id))
+        db.execute("UPDATE model_requests SET result = ? WHERE id = ? AND result IS NULL",
+                   (json.dumps(call), reservation.request_id))
+
+
+def recover_requests(attempt: Path) -> list[dict]:
+    # The provider may have accepted a request before the worker disappeared.
+    # Keep the charge and let the in-flight slot expire at its original deadline.
+    with closing(sqlite3.connect(attempt.parent / "workflow.sqlite3")) as db, db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_requests'").fetchone():
+            return []
+        unknown = {"status": "unknown", "error": "Worker stopped before the request outcome was recorded."}
+        db.execute("UPDATE model_requests SET result = ? WHERE attempt = ? AND result IS NULL",
+                   (json.dumps(unknown), attempt.name))
+        return [json.loads(result) for (result,) in db.execute(
+            "SELECT result FROM model_requests WHERE attempt = ? ORDER BY id", (attempt.name,)
+        )]

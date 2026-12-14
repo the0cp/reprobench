@@ -15,14 +15,15 @@ import signal
 import sqlite3
 import subprocess
 import sys
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import mkdtemp
 import time
 
 from reprobench_proposals import (
     ACTIONS, PROPOSAL_SOURCES, ComparisonAlternative, ProposalImport, brief_inputs, load_object, make_brief,
     make_feedback, review_proposal, validate_brief, validate_review,
 )
-from reprobench_report import write_report_files
+from reprobench_report import write_json, write_report_files
+from reprobench_workers import command_guard
 
 
 REVISIONS = ("baseline", "candidate")
@@ -126,7 +127,7 @@ def load_alternatives(path: Path | None, registry: dict, case: dict) -> dict[str
     return alternatives
 
 
-def run_command(argv: list[str], directory: Path, timeout: float):
+def run_command(argv: list[str], directory: Path, timeout: float, guard):
     start = time.monotonic()
     env = {"PATH": os.defpath, "HOME": str(directory), "TMPDIR": str(directory), "LC_ALL": "C"}
     try:
@@ -141,6 +142,7 @@ def run_command(argv: list[str], directory: Path, timeout: float):
         }
 
     with process:
+        guard.write(f"{process.pid}\n".encode())
         try:
             remaining = max(0, timeout - (time.monotonic() - start))
             stdout, stderr = process.communicate(timeout=remaining)
@@ -151,6 +153,7 @@ def run_command(argv: list[str], directory: Path, timeout: float):
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
             stdout, stderr = process.communicate()
+        guard.write(b"0\n")
     return {
         "argv": argv, "status": status, "returncode": process.returncode,
         "stdout": stdout.decode("utf-8", errors="replace"),
@@ -159,9 +162,9 @@ def run_command(argv: list[str], directory: Path, timeout: float):
     }
 
 
-def run_revision(compiler: str, name: str, inputs: list[str], directory: Path, timeout: int):
+def run_revision(compiler: str, name: str, inputs: list[str], directory: Path, timeout: int, guard):
     start = time.monotonic()
-    build = run_command([compiler, *COMPILE_FLAGS, f"{name}.c", "-o", "probe"], directory, timeout)
+    build = run_command([compiler, *COMPILE_FLAGS, f"{name}.c", "-o", "probe"], directory, timeout, guard)
     result = {"status": build["status"], "build": build, "run": None, "measurements": None}
     if build["status"] != "completed":
         return result
@@ -170,7 +173,7 @@ def run_revision(compiler: str, name: str, inputs: list[str], directory: Path, t
     if remaining <= 0:
         result["status"] = "timed_out"
         return result
-    run = run_command(["./probe", *inputs], directory, remaining)
+    run = run_command(["./probe", *inputs], directory, remaining, guard)
     result.update(status=run["status"], run=run)
     if run["status"] != "completed":
         return result
@@ -259,38 +262,6 @@ def compare(
     inputs = [sample["hex"] for sample in case["samples"]]
     compiler = shutil.which("cc", path=os.defpath) or "cc"
     started_at = datetime.now(timezone.utc).isoformat()
-    start = time.monotonic()
-    executions = {}
-    with TemporaryDirectory(prefix="reprobench-") as work:
-        root = Path(work)
-        compiler_info = run_command([compiler, "--version"], root, timeout)
-        if compiler_info["status"] == "completed":
-            for name in REVISIONS:
-                directory = root / name
-                directory.mkdir()
-                (directory / f"{name}.c").write_bytes(sources[name])
-                executions[name] = run_revision(compiler, name, inputs, directory, timeout)
-                if executions[name]["status"] == "cancelled":
-                    break
-    elapsed = time.monotonic() - start
-
-    observations = []
-    for index, sample in enumerate(case["samples"]):
-        actual = dict.fromkeys(REVISIONS)
-        for name, execution in executions.items():
-            if execution["measurements"] is not None:
-                actual[name] = execution["measurements"][index]
-        matched = None if None in actual.values() else actual == sample["expected"]
-        observations.append({"sample_id": sample["id"], "actual": actual, "matched": matched})
-
-    outcome = "matched" if all(item["matched"] for item in observations) else "different"
-    if any(item["matched"] is None for item in observations):
-        outcome = "incomplete"
-    if compiler_info["status"] == "cancelled" or any(
-        execution["status"] == "cancelled" for execution in executions.values()
-    ):
-        outcome = "cancelled"
-
     distribution = "Linux"
     with suppress(OSError):
         distribution = platform.freedesktop_os_release().get("PRETTY_NAME", distribution)
@@ -301,18 +272,12 @@ def compare(
         "case": case,
         "registry": registry,
         "selection": plan,
-        "execution_source": "Measured during this run" if any(
-            execution["measurements"] is not None for execution in executions.values()
-        ) else "Measurement unavailable",
         "environment": {
             "distribution": distribution, "platform": platform.platform(),
-            "python": platform.python_version(), "compiler": compiler_info,
+            "python": platform.python_version(),
         },
         "budget": budget,
-        "executions": executions,
-        "observations": observations,
-        "outcome": outcome,
-        "elapsed_seconds": elapsed,
+        "executions": {},
         "rerun_from_bundle": [
             "python3", "-m", "reprobench", "compare", "--template", ".", "--case", "case.json",
             "--output", "../reruns", "--timeout", str(timeout),
@@ -321,10 +286,30 @@ def compare(
     if ci_failure is not None:
         report["ci_failure"] = ci_failure
     report_path = bundle / "report.json"
-    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    executions = report["executions"]
+    start = time.monotonic()
+    with command_guard() as (root, guard):
+        compiler_info = run_command([compiler, "--version"], root, timeout, guard)
+        report["environment"]["compiler"] = compiler_info
+        if compiler_info["status"] == "completed":
+            for name in REVISIONS:
+                # An interrupted revision may already have run. Save the previous
+                # measurements before crossing each execution boundary.
+                report["pending_revision"] = name
+                save_measurements(report_path, report, start)
+                directory = root / name
+                directory.mkdir()
+                (directory / f"{name}.c").write_bytes(sources[name])
+                executions[name] = run_revision(compiler, name, inputs, directory, timeout, guard)
+                if executions[name]["status"] == "cancelled":
+                    break
+    report.pop("pending_revision", None)
+    save_measurements(report_path, report, start)
+    observations = report["observations"]
+    elapsed = report["elapsed_seconds"]
+    outcome = report["outcome"]
     if audit is not None:
-        feedback = json.dumps(make_feedback(report), indent=2) + "\n"
-        (bundle / "feedback.json").write_text(feedback, encoding="utf-8")
+        write_json(bundle / "feedback.json", make_feedback(report))
 
     print(f"Measured values in {registry['unit']} (baseline -> candidate)")
     for sample, observation in zip(case["samples"], observations):
@@ -344,12 +329,41 @@ def compare(
     return {"matched": 0, "different": 1, "incomplete": 1, "cancelled": 130}[outcome]
 
 
+def save_measurements(path: Path, report: dict, start: float):
+    executions = report["executions"]
+    case = report["case"]
+    compiler_info = report["environment"]["compiler"]
+    observations = []
+    for index, sample in enumerate(case["samples"]):
+        actual = dict.fromkeys(REVISIONS)
+        for name, execution in executions.items():
+            if execution["measurements"] is not None:
+                actual[name] = execution["measurements"][index]
+        matched = None if None in actual.values() else actual == sample["expected"]
+        observations.append({"sample_id": sample["id"], "actual": actual, "matched": matched})
+
+    outcome = "matched" if all(item["matched"] for item in observations) else "different"
+    if any(item["matched"] is None for item in observations):
+        outcome = "incomplete"
+    if compiler_info["status"] == "cancelled" or any(
+        execution["status"] == "cancelled" for execution in executions.values()
+    ):
+        outcome = "cancelled"
+    report.update(
+        observations=observations, outcome=outcome, elapsed_seconds=time.monotonic() - start,
+        execution_source="Measured during this run" if any(
+            execution["measurements"] is not None for execution in executions.values()
+        ) else "Measurement unavailable",
+    )
+    write_json(path, report)
+
+
 def save_proposal_audit(directory: Path, audit: dict):
     record = {"id": directory.name, "reviewed_at_utc": datetime.now(timezone.utc).isoformat(), **audit}
-    (directory / "proposal-audit.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    write_json(directory / "proposal-audit.json", record)
 
 
-def record_run_review(bundle: Path, response: Path, source: str) -> int:
+def record_run_review(bundle: Path, response: Path, source: str, *, attempt_id: str | None = None) -> int:
     report = load_object((bundle / "report.json").read_text(encoding="utf-8"), "Report")
     selection = report.get("selection")
     if (report.get("schema_version") != 1 or not isinstance(report.get("run_id"), str)
@@ -374,8 +388,10 @@ def record_run_review(bundle: Path, response: Path, source: str) -> int:
 
     reviews = bundle / "reviews"
     reviews.mkdir(exist_ok=True)
-    destination = Path(mkdtemp(prefix="review-", dir=reviews)) / "review.json"
-    destination.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    directory = reviews / f"review-{attempt_id}" if attempt_id else Path(mkdtemp(prefix="review-", dir=reviews))
+    directory.mkdir(exist_ok=True)
+    destination = directory / "review.json"
+    write_json(destination, record)
     if record["status"] == "rejected":
         print(f"Review rejected. {record['reason']} Audit saved to {destination}", file=sys.stderr)
         return 2
@@ -383,7 +399,7 @@ def record_run_review(bundle: Path, response: Path, source: str) -> int:
     return 0
 
 
-def render_bundle(bundle: Path):
+def read_bundle(bundle: Path) -> dict:
     report = json.loads((bundle / "report.json").read_text(encoding="utf-8"))
     if not isinstance(report, dict) or report.get("schema_version") != 1:
         raise ValueError("Expected a Reprobench report with schema version 1.")
@@ -391,6 +407,11 @@ def render_bundle(bundle: Path):
     case = load_case(bundle / "case.json", registry)
     if report.get("case") != case or report.get("registry") != registry:
         raise ValueError("The saved case and registry must match the report to regenerate its archive.")
+    return report
+
+
+def render_bundle(bundle: Path):
+    report = read_bundle(bundle)
     try:
         write_report_files(bundle, report)
     except (KeyError, TypeError, AttributeError) as error:
@@ -411,7 +432,7 @@ def prepare_brief(args: argparse.Namespace, *, context: str | None = None) -> di
 
 def workflow_command(args: argparse.Namespace) -> int:
     from reprobench_models import relay_reply
-    from reprobench_workflow import advance_workflow, run_fixed_rule, start_workflow, workflow_status
+    from reprobench_workflow import advance_workflow, recover_workflow, run_fixed_rule, start_workflow, workflow_status
 
     if args.workflow_command in ("ingest-github", "advance"):
         if args.stream and args.api_base is None and args.provider is None:
@@ -458,6 +479,13 @@ def workflow_command(args: argparse.Namespace) -> int:
         else:
             job = start_workflow(args.output, args.event_id, settings, prepare_brief(args))
         code = 0
+        if args.workflow_command == "ingest-github" and (args.fixed_rule or args.recover_model_errors):
+            with redirect_stdout(sys.stderr):
+                recovered = recover_workflow(job, compare, record_run_review, read_bundle,
+                                             automatic=True, fixed_only=args.fixed_rule)
+            if recovered is not None:
+                print(json.dumps(workflow_status(job), indent=2))
+                return recovered
         if args.workflow_command == "ingest-github" and args.fixed_rule:
             with redirect_stdout(sys.stderr):
                 code = run_fixed_rule(job, compare)
@@ -477,6 +505,11 @@ def workflow_command(args: argparse.Namespace) -> int:
     if args.workflow_command == "status":
         print(json.dumps(workflow_status(args.job), indent=2))
         return 0
+    if args.workflow_command == "recover":
+        with redirect_stdout(sys.stderr):
+            code = recover_workflow(args.job, compare, record_run_review, read_bundle)
+        print(json.dumps(workflow_status(args.job), indent=2))
+        return code or 0
     if args.workflow_command == "evaluate":
         from reprobench_evaluation import evaluate_pairs
 
@@ -553,6 +586,8 @@ def main() -> int:
                         help="Retries per step with --recover-model-errors, within the job call budget (default 1).")
     status = workflow_commands.add_parser("status", help="Show the saved investigation state.")
     status.add_argument("--job", required=True, type=Path, help="Workflow job directory.")
+    recover = workflow_commands.add_parser("recover", help="Resume a lost local worker from its last checkpoint.")
+    recover.add_argument("--job", required=True, type=Path, help="Workflow job directory.")
     evaluate = workflow_commands.add_parser("evaluate", help="Compare saved fixed-rule and model jobs offline.")
     evaluate.add_argument("--pair", type=Path, nargs=2, action="append", required=True, metavar=("FIXED", "MODEL"),
                           help="Two jobs for the same event and brief. Repeat for multiple cases.")

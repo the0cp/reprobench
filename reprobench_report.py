@@ -3,6 +3,7 @@
 from datetime import datetime
 from decimal import Decimal
 from html import escape
+import json
 from pathlib import Path
 from shlex import join
 from tempfile import TemporaryDirectory
@@ -69,6 +70,13 @@ summary { cursor: pointer; font-weight: 650; }
 """
 
 
+def write_json(path: Path, document: dict):
+    # A killed worker must leave the previous complete checkpoint readable.
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
 def write_report_files(bundle: Path, report: dict):
     page = render_report(report)
     with TemporaryDirectory(prefix=".report-", dir=bundle) as directory:
@@ -97,6 +105,7 @@ def render_report(report: dict) -> str:
     evidence = f"<h3>Recorded evidence</h3><pre>{text(case['evidence'])}</pre>" if case.get("evidence") else ""
     needed = f"<p><strong>Evidence still needed</strong> {text(case['evidence_needed'])}</p>" if case.get("evidence_needed") else ""
     recovery = report.get("model_recovery")
+    worker = report.get("worker_recovery")
     usage = report.get("model_usage")
     review = report.get("model_review")
     reason = f"<dt>Rationale</dt><dd>{text(plan['reason'])}</dd>" if "reason" in plan else ""
@@ -132,6 +141,7 @@ def render_report(report: dict) -> str:
   {execution_section(report)}
   {usage_section(usage) if usage and (usage['calls'] or usage.get('skipped')) else ''}
   {recovery_section(recovery) if recovery else ''}
+  {worker_section(worker) if worker else ''}
   <section aria-labelledby="plan-heading">
     <h2 id="plan-heading">Evidence and plan</h2>
     <dl>
@@ -191,6 +201,15 @@ def usage_section(usage: dict) -> str:
           <th class="number">Input</th><th class="number">Output</th><th class="number">Total</th></tr></thead>
         <tbody>{''.join(rows)}</tbody>
       </table></div>
+    </section>"""
+
+
+def worker_section(worker: dict) -> str:
+    return f"""<section aria-labelledby="worker-heading">
+      <h2 id="worker-heading">Worker recovery</h2>
+      <p>{text(worker['reason'])}</p>
+      <dl><dt>Interrupted step</dt><dd>{text(worker['step'])}</dd>
+          <dt>Requests with unknown outcomes</dt><dd>{text(worker['unknown_calls'])}</dd></dl>
     </section>"""
 
 
@@ -270,7 +289,7 @@ def execution_section(report: dict) -> str:
         if reference.startswith(("https://", "http://")):
             source = f'<a href="{source}">Upstream source</a>'
         phases = ""
-        status = "skipped"
+        status = "unconfirmed" if name == report.get("pending_revision") else "skipped"
         if execution:
             seconds = execution["build"]["elapsed_seconds"]
             phases = command_details("Build", execution["build"])

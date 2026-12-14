@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import sleep
+from time import monotonic, sleep
 import unittest
 from zipfile import ZipFile
 
@@ -49,6 +49,9 @@ class WorkflowTests(unittest.TestCase):
         return json.loads(result.stdout)
 
     def ingest_github(self, *args, **run_overrides):
+        return self.run_cli(*self.intake_args(*args, **run_overrides))
+
+    def intake_args(self, *args, **run_overrides):
         event = self.directory / "event.json"
         event.write_text(json.dumps({
             "action": "completed",
@@ -58,9 +61,13 @@ class WorkflowTests(unittest.TestCase):
                 "conclusion": "failure", "head_sha": "1" * 40, **run_overrides,
             },
         }))
-        return self.run_cli("ingest-github", "--event", str(event), "--log", str(self.directory / "ci.log"),
-                            "--test", "test_measurement", "--template", str(self.template),
-                            "--case", str(self.template / "case.json"), "--output", str(self.jobs), "--simulated", *args)
+        return ("ingest-github", "--event", str(event), "--log", str(self.directory / "ci.log"),
+                "--test", "test_measurement", "--template", str(self.template),
+                "--case", str(self.template / "case.json"), "--output", str(self.jobs), "--simulated", *args)
+
+    def launch_worker(self, *args):
+        return subprocess.Popen([sys.executable, "-B", "-m", "reprobench", "workflow", *args],
+                                cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     @contextmanager
     def model_endpoint(self, respond, *, received=None, usage=None, raw=False, retry_after=None):
@@ -109,6 +116,224 @@ class WorkflowTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+
+    def test_lost_review_keeps_the_original_measurements_and_does_not_resend(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        received = Event()
+        release = Event()
+        steps = []
+
+        def respond(packet):
+            steps.append(packet["step"])
+            if packet["step"] == "proposal":
+                return 200, proposal_for(packet["brief"])
+            received.set()
+            release.wait(15)
+            return None
+
+        with self.model_endpoint(respond) as api:
+            args = self.intake_args(*api, "--recover-model-errors")
+            with self.launch_worker(*args) as worker:
+                try:
+                    self.assertTrue(received.wait(10))
+                    job, = self.jobs.glob("job-*")
+                    live = self.status(job)
+                    self.assertEqual(live["worker"]["status"], "active")
+                    bundle = job / live["run_bundle"]
+                    before = json.loads((bundle / "report.json").read_text())
+                    denied = self.run_cli("recover", "--job", job)
+                    self.assertEqual(denied.returncode, 2)
+                    self.assertIn("active worker", denied.stderr)
+                    sleep(2.1)
+                    self.assertGreater(self.status(job)["worker"]["last_heartbeat_utc"],
+                                       live["worker"]["last_heartbeat_utc"])
+                finally:
+                    worker.kill()
+                    worker.wait(timeout=5)
+                    release.set()
+            self.assertEqual(self.status(job)["worker"]["status"], "lost")
+            recovered = self.run_cli(*args)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            status = json.loads(recovered.stdout)
+            self.assertEqual(json.loads(self.run_cli(*args).stdout), status)
+        self.assertEqual(steps, ["proposal", "review"])
+        self.assertEqual(status["state"], "completed_without_review")
+        self.assertEqual(status["run_bundle"], live["run_bundle"])
+        self.assertEqual(status["model_usage"]["calls"], 2)
+        self.assertIsNone(status["model_usage"]["total_tokens"])
+        self.assertEqual(status["model_usage"]["requests"][1]["status"], "unknown")
+        with ZipFile(bundle / "reproduction.zip") as archive:
+            report = json.loads(archive.read("report.json"))
+        self.assertEqual(report["worker_recovery"]["unknown_calls"], 1)
+        self.assertEqual(report["executions"], before["executions"])
+        self.assertEqual(report["model_usage"], status["model_usage"])
+        self.assertNotIn("model_review", report)
+        self.assertIn("Worker recovery", (bundle / "report.html").read_text())
+
+    def test_two_recoveries_of_one_lost_proposal_allow_one_fixed_comparison(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        received = Event()
+        release = Event()
+        requests = []
+
+        def stall(packet):
+            requests.append(packet)
+            received.set()
+            release.wait(15)
+
+        with self.model_endpoint(stall) as api:
+            args = self.intake_args(*api, "--recover-model-errors")
+            with self.launch_worker(*args) as worker:
+                try:
+                    self.assertTrue(received.wait(10))
+                finally:
+                    worker.kill()
+                    worker.wait(timeout=5)
+                    release.set()
+            job, = self.jobs.glob("job-*")
+            with self.launch_worker(*args) as first, self.launch_worker(*args) as second:
+                for proc in (first, second):
+                    _, error = proc.communicate(timeout=15)
+                    self.assertEqual(proc.returncode, 0, error)
+            status = self.status(job)
+            self.assertEqual(len(requests), 1)
+        self.assertEqual(status["state"], "completed_without_review")
+        self.assertEqual(status["model_usage"]["calls"], 1)
+        self.assertEqual(status["worker_recovery"]["unknown_calls"], 1)
+        bundle, = job.glob("attempt-*/execution/run-*")
+        report = json.loads((bundle / "report.json").read_text())
+        self.assertEqual(report["outcome"], "matched")
+        self.assertEqual(report["selection"]["source"], "Fixed rule")
+        self.assertEqual(report["model_recovery"]["model_calls"], 1)
+
+    def test_manual_recovery_requires_explicit_resume_and_preserves_the_call_budget(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        received = Event()
+        release = Event()
+        requests = []
+
+        def stall(packet):
+            requests.append(packet)
+            received.set()
+            release.wait(15)
+
+        with self.model_endpoint(stall) as api:
+            args = self.intake_args(*api, "--max-model-calls", "1")
+            with self.launch_worker(*args) as worker:
+                try:
+                    self.assertTrue(received.wait(10))
+                finally:
+                    worker.kill()
+                    worker.wait(timeout=5)
+                    release.set()
+            job, = self.jobs.glob("job-*")
+            recovered = self.run_cli("recover", "--job", job)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            status = json.loads(recovered.stdout)
+            self.assertEqual(status["state"], "awaiting_proposal")
+            self.assertEqual(status["model_usage"]["requests"][0]["status"], "unknown")
+            repeated = self.run_cli(*args)
+            self.assertEqual(json.loads(repeated.stdout), status)
+            self.assertIn("workflow advance", repeated.stderr)
+            limited = self.run_cli("advance", "--step", "proposal", "--job", job, *api)
+            self.assertIn("budget is exhausted", limited.stderr)
+        self.assertEqual(len(requests), 1)
+        answer = self.directory / "answer.json"
+        answer.write_text(json.dumps(proposal_for(requests[0]["brief"])))
+        result = self.run_cli("advance", "--step", "proposal", "--job", job, "--response", answer,
+                              "--source", "recorded")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        resumed = self.status(job)
+        self.assertEqual(resumed["state"], "awaiting_review")
+        self.assertEqual(resumed["model_usage"]["calls"], 1)
+
+    def test_candidate_worker_death_stops_probe_and_retains_baseline_only(self):
+        (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
+        marker = self.directory / "probe.pid"
+        candidate = self.template / "candidate.c"
+        candidate.write_text('#include <unistd.h>\n' + candidate.read_text().replace(
+            'for (int i', f'FILE *f = fopen("{marker}", "w"); fprintf(f, "%d", getpid()); fclose(f); '
+                          'sleep(10);\n    for (int i'))
+        registry = self.template / "registry.json"
+        document = json.loads(registry.read_text())
+        document["revisions"]["candidate"]["sha256"] = sha256(candidate.read_bytes()).hexdigest()
+        registry.write_text(json.dumps(document))
+        with self.launch_worker(*self.intake_args("--fixed-rule")) as worker:
+            try:
+                deadline = monotonic() + 10
+                while not marker.exists() and monotonic() < deadline and worker.poll() is None:
+                    sleep(0.02)
+                self.assertTrue(marker.exists())
+            finally:
+                worker.kill()
+                worker.wait(timeout=5)
+            worker.communicate(timeout=4)
+        job, = self.jobs.glob("job-*")
+        pid = int(marker.read_text())
+        stat = Path(f"/proc/{pid}/stat")
+        self.assertFalse(stat.exists() and stat.read_text().split()[2] not in ("X", "Z"))
+        recovered = self.run_cli("recover", "--job", job)
+        self.assertEqual(recovered.returncode, 130, recovered.stderr)
+        status = json.loads(recovered.stdout)
+        self.assertEqual(status["state"], "interrupted")
+        self.assertEqual(json.loads(self.ingest_github("--fixed-rule").stdout), status)
+        bundle, = job.glob("attempt-*/execution/run-*")
+        report = json.loads((bundle / "report.json").read_text())
+        self.assertEqual(report["outcome"], "incomplete")
+        self.assertEqual(report["pending_revision"], "candidate")
+        self.assertEqual(report["observations"][0]["actual"], {"baseline": 7, "candidate": None})
+        self.assertIsNone(report["observations"][0]["matched"])
+        self.assertIn("unconfirmed", (bundle / "report.html").read_text())
+
+    def test_recovery_reuses_a_saved_reply_or_a_finished_run_at_the_comparison_boundary(self):
+        for phase in ("before", "after"):
+            with self.subTest(phase=phase):
+                self.jobs = self.directory / phase
+                job = self.start()
+                brief = json.loads((job / "proposal-request.json").read_text())["brief"]
+                (job / "answer.json").write_text(json.dumps(proposal_for(brief)))
+                script = """
+from functools import partial
+import os
+from pathlib import Path
+import sys
+from reprobench import compare, record_run_review
+from reprobench_models import relay_reply
+from reprobench_workflow import advance_workflow
+
+job = Path(sys.argv[1])
+def stop_at_boundary(*args, **kwargs):
+    if sys.argv[2] == "after":
+        assert compare(*args, **kwargs) == 0
+    os._exit(71)
+
+reply = partial(relay_reply, path=job / "answer.json", source="recorded")
+advance_workflow(job, "proposal", reply, stop_at_boundary, record_run_review)
+"""
+                stopped = subprocess.run([sys.executable, "-B", "-c", script, job, phase],
+                                         cwd=ROOT, capture_output=True, timeout=15)
+                self.assertEqual(stopped.returncode, 71, stopped.stderr)
+                (job / "answer.json").unlink()
+                original = list(job.glob("attempt-*/execution/run-*"))
+                self.assertEqual(len(original), int(phase == "after"))
+                recovered = self.run_cli("recover", "--job", job)
+                self.assertEqual(recovered.returncode, 0, recovered.stderr)
+                state = json.loads(recovered.stdout)
+                self.assertEqual(state["state"], "awaiting_review")
+                self.assertEqual(state["model_usage"]["calls"], 0)
+                action = "restore_run" if phase == "after" else "resume_reply"
+                self.assertEqual(state["worker_recovery"]["action"], action)
+                bundle, = job.glob("attempt-*/execution/run-*")
+                if original:
+                    self.assertEqual(bundle, original[0])
+                feedback = json.loads((job / "review-request.json").read_text())["feedback"]
+                self.assertEqual(feedback["run_id"], bundle.name)
+                self.assertEqual(json.loads(self.run_cli("recover", "--job", job).stdout), state)
+                (job / "review.json").write_text(json.dumps(review_for(feedback)))
+                reviewed = self.run_cli("advance", "--job", job, "--step", "review", "--response",
+                                        job / "review.json", "--source", "recorded")
+                self.assertEqual(reviewed.returncode, 0, reviewed.stderr)
+                self.assertEqual(self.status(job)["state"], "completed")
 
     def test_github_failure_opens_one_job_and_traces_the_measured_report(self):
         raw_log = (b"Earlier job output\r\nSetup complete\r\nRunning tests\r\n"

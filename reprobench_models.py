@@ -5,11 +5,12 @@ from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 import json
 from math import ceil
-from multiprocessing import get_context
+from multiprocessing import get_context, parent_process
 from multiprocessing.connection import Connection
 import os
 from pathlib import Path
 import re
+from threading import Thread
 from time import monotonic, time
 import tomllib
 from urllib.error import HTTPError, URLError
@@ -212,6 +213,13 @@ def send_chat_request(call: Request, provider: ChatProvider) -> ModelReply:
 
 
 def _fetch_chat(call: Request, provider: ChatProvider, output: Connection) -> None:
+    # The parent normally enforces the deadline. If it dies mid-read, close
+    # the connection as well, even when a provider keeps sending heartbeats.
+    def watch_worker():
+        parent_process().join()
+        os._exit(1)
+
+    Thread(target=watch_worker, daemon=True).start()
     loopback = urlsplit(provider.base_url).hostname in ("localhost", "127.0.0.1", "::1")
     opener = build_opener(RejectRedirects(), ProxyHandler({}) if loopback else ProxyHandler())
     try:

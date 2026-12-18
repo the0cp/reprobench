@@ -119,6 +119,20 @@ reprobench workflow evaluate --pair "$fixed_job" "$model_job"
 
 Repeat `--pair` for additional events. Each pair must share the initial evidence, actions, and experiment budget. The JSON shows selected actions, measured inputs, observations, time, and token usage. Fallbacks and requests for evidence are counted separately.
 
+## Inspect workflow health
+
+Read saved jobs without contacting a provider, recovering workers or running C code:
+
+```sh
+reprobench workflow metrics --jobs "$scratch/jobs"
+reprobench workflow metrics --jobs "$scratch/jobs" --format html > health.html
+reprobench workflow metrics --pair "$fixed_job" "$model_job" --format html > comparison.html
+```
+
+`--jobs` accepts job folders or their parent directories. Each resolved job path counts once. Each `--pair` adds the model job and compares its measurements with a verified baseline on shared inputs. A changed result alone cannot establish a better diagnosis.
+
+The snapshot groups requests by step and provider/model. P50, P95 and P99 use the nearest rank of recorded durations, including failures. Timeout rates exclude pending, unknown and locally skipped calls. Degradation rates count settled model jobs that used a fallback, lost a review or needed evidence after a model failure. Missing measurements stay unknown.
+
 ## Register a comparison
 
 Prepare these files in a trusted directory:

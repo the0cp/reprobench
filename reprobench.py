@@ -515,6 +515,17 @@ def workflow_command(args: argparse.Namespace) -> int:
 
         print(json.dumps(evaluate_pairs(args.pair), indent=2))
         return 0
+    if args.workflow_command == "metrics":
+        from reprobench_metrics import collect_metrics
+
+        metrics = collect_metrics(args.jobs, args.pair)
+        if args.format == "html":
+            from reprobench_metrics import render_metrics
+
+            print(render_metrics(metrics))
+        else:
+            print(json.dumps(metrics, indent=2, allow_nan=False))
+        return 0
 
     if args.step == "proposal" and platform.system() != "Linux":
         raise ValueError("The C runner requires Linux.")
@@ -591,6 +602,12 @@ def main() -> int:
     evaluate = workflow_commands.add_parser("evaluate", help="Compare saved fixed-rule and model jobs offline.")
     evaluate.add_argument("--pair", type=Path, nargs=2, action="append", required=True, metavar=("FIXED", "MODEL"),
                           help="Two jobs for the same event and brief. Repeat for multiple cases.")
+    metrics = workflow_commands.add_parser("metrics", help="Summarize saved jobs, provider latency and recovery.")
+    metrics.add_argument("--jobs", type=Path, nargs="+", default=[], metavar="DIR",
+                         help="One or more job directories or output directories containing job-* folders.")
+    metrics.add_argument("--pair", type=Path, nargs=2, action="append", default=[], metavar=("FIXED", "MODEL"),
+                         help="Include the model job and compare it with its fixed baseline. Repeat for more pairs.")
+    metrics.add_argument("--format", choices=("json", "html"), default="json", help="Print JSON or standalone HTML.")
     advance = workflow_commands.add_parser("advance", help="Process a proposal or review response.")
     advance.add_argument("--job", required=True, type=Path, help="Workflow job directory.")
     advance.add_argument("--step", required=True, choices=("proposal", "review"), help="Expected model step.")

@@ -19,12 +19,15 @@ from reprobench_requests import Blocked, finish_request, recover_requests, reser
 from reprobench_workers import worker_lease, worker_status
 
 
+def job_name(event_id: str) -> str:
+    return "job-" + sha256(event_id.encode()).hexdigest()[:16]
+
+
 def start_workflow(output: Path, event_id: str, settings: dict, brief: dict, *,
                    intake_files: dict[str, bytes] | None = None) -> Path:
     if not event_id.strip():
         raise ValueError("A workflow requires a nonempty event ID.")
-    job_id = sha256(event_id.encode()).hexdigest()[:16]
-    job = output.resolve() / f"job-{job_id}"
+    job = output.resolve() / job_name(event_id)
     job.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(job / "workflow.sqlite3")) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS workflow (
@@ -51,13 +54,16 @@ def start_workflow(output: Path, event_id: str, settings: dict, brief: dict, *,
 
 
 def workflow_status(job: Path) -> dict:
-    workflow = load_workflow(job)
+    with closing(open_ledger(job)) as db:
+        db.execute("BEGIN")
+        workflow = read_workflow(db, job)
+        usage = read_usage(db, workflow)
     state = workflow["state"]
     next_request = {"awaiting_proposal": "proposal-request.json", "awaiting_review": "review-request.json"}.get(state)
     status = {
         "event_id": workflow["event_id"], "job": str(job.resolve()), "state": state,
         "request": next_request, "last_attempt": workflow["last_attempt"], "run_bundle": workflow["run_bundle"],
-        "model_usage": model_usage(job, workflow),
+        "model_usage": usage,
     }
     if state.startswith("running_"):
         status["worker"] = worker_status(job)
@@ -68,22 +74,28 @@ def workflow_status(job: Path) -> dict:
 
 
 def model_usage(job: Path, workflow: sqlite3.Row) -> dict | None:
+    with closing(open_ledger(job)) as db:
+        return read_usage(db, workflow)
+
+
+def read_usage(db: sqlite3.Connection, workflow: sqlite3.Row) -> dict | None:
     limit = json.loads(workflow["settings"]).get("max_model_calls")
     requests = []
     skipped = []
-    with closing(sqlite3.connect(job / "workflow.sqlite3")) as db:
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "model_requests" in tables:
-            for step, provider, model, result in db.execute(
-                "SELECT step, provider, model, result FROM model_requests ORDER BY id"
-            ):
-                details = json.loads(result) if result else {"status": "reserved"}
-                requests.append({"step": step, "provider": provider, "model": model, **details})
-        if "model_skips" in tables:
-            db.row_factory = sqlite3.Row
-            skipped = [dict(row) for row in db.execute(
-                "SELECT step, provider, model, status, reason, backoff_seconds FROM model_skips ORDER BY rowid"
-            )]
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "model_requests" in tables:
+        attempts = set()
+        for attempt, step, provider, model, result in db.execute(
+            "SELECT attempt, step, provider, model, result FROM model_requests ORDER BY id"
+        ):
+            details = json.loads(result) if result else {"status": "reserved"}
+            requests.append({"step": step, "provider": provider, "model": model, **details,
+                             "retry": attempt in attempts})
+            attempts.add(attempt)
+    if "model_skips" in tables:
+        skipped = [dict(row) for row in db.execute(
+            "SELECT step, provider, model, status, reason, backoff_seconds FROM model_skips ORDER BY rowid"
+        )]
     if limit is None and not requests and not skipped:
         return None  # Jobs created before metering have no historical request counts.
     summary = {"calls": len(requests), "max_calls": limit, "requests": requests, "skipped": skipped}
@@ -482,13 +494,22 @@ def load_feedback(bundle: Path) -> dict:
     return expected
 
 
-def load_workflow(job: Path) -> sqlite3.Row:
+def open_ledger(job: Path) -> sqlite3.Connection:
     database = job / "workflow.sqlite3"
     if not database.is_file():
         raise ValueError(f"Workflow database missing from {job}.")
-    with closing(sqlite3.connect(database)) as db:
-        db.row_factory = sqlite3.Row
-        workflow = db.execute("SELECT * FROM workflow WHERE id = 1").fetchone()
+    db = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def load_workflow(job: Path) -> sqlite3.Row:
+    with closing(open_ledger(job)) as db:
+        return read_workflow(db, job)
+
+
+def read_workflow(db: sqlite3.Connection, job: Path) -> sqlite3.Row:
+    workflow = db.execute("SELECT * FROM workflow WHERE id = 1").fetchone()
     if workflow is None:
         raise ValueError(f"Workflow record missing from {job}.")
     return workflow

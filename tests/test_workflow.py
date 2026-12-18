@@ -139,6 +139,10 @@ class WorkflowTests(unittest.TestCase):
                     job, = self.jobs.glob("job-*")
                     live = self.status(job)
                     self.assertEqual(live["worker"]["status"], "active")
+                    snapshot = json.loads(self.run_cli("metrics", "--jobs", job).stdout)
+                    self.assertEqual(snapshot["jobs"]["running_workers"], {"active": 1})
+                    self.assertEqual(snapshot["requests"]["reserved"], 1)
+                    self.assertEqual(snapshot["requests"]["finished"], 1)
                     bundle = job / live["run_bundle"]
                     before = json.loads((bundle / "report.json").read_text())
                     denied = self.run_cli("recover", "--job", job)
@@ -152,6 +156,11 @@ class WorkflowTests(unittest.TestCase):
                     worker.wait(timeout=5)
                     release.set()
             self.assertEqual(self.status(job)["worker"]["status"], "lost")
+            lost = json.loads(self.run_cli("metrics", "--jobs", job).stdout)
+            self.assertEqual(lost["jobs"]["running_workers"], {"lost": 1})
+            self.assertEqual(lost["jobs"]["attention"], [
+                {"job": job.name, "state": "running_review", "worker": "lost"},
+            ])
             recovered = self.run_cli(*args)
             self.assertEqual(recovered.returncode, 0, recovered.stderr)
             status = json.loads(recovered.stdout)
@@ -169,6 +178,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(report["model_usage"], status["model_usage"])
         self.assertNotIn("model_review", report)
         self.assertIn("Worker recovery", (bundle / "report.html").read_text())
+        metrics = json.loads(self.run_cli("metrics", "--jobs", job, self.jobs).stdout)
+        self.assertEqual(metrics["jobs"]["count"], 1)
+        self.assertEqual(metrics["jobs"]["recovered"], 1)
+        self.assertEqual(metrics["jobs"]["attention"], [])
+        self.assertEqual(metrics["jobs"]["degradations"], {"review_unavailable": 1})
+        self.assertEqual(metrics["requests"]["calls"], 2)
+        self.assertEqual(metrics["requests"]["unknown"], 1)
+        self.assertIsNone(metrics["steps"]["review"]["timeout_rate"])
 
     def test_two_recoveries_of_one_lost_proposal_allow_one_fixed_comparison(self):
         (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
@@ -703,6 +720,21 @@ api_key_env = "OTHER_FIXTURE_KEY"
         self.assertIsNone(third["model"]["execution_seconds"])
         self.assertEqual(third["model"]["measured_inputs"], 0)
 
+        metrics = self.run_cli("metrics", "--jobs", self.jobs, *pairs)
+        self.assertEqual(metrics.returncode, 0, metrics.stderr)
+        summary = json.loads(metrics.stdout)
+        self.assertEqual(summary["jobs"]["count"], 3)
+        self.assertEqual(summary["jobs"]["degradation_rate"], 1 / 3)
+        self.assertEqual(summary["requests"]["rate_limited"], 1)
+        self.assertEqual([c["decision"] for c in summary["comparison"]["cases"]],
+                         ["same_action", "fallback", "request_evidence"])
+        self.assertEqual(summary["comparison"]["cases"][0]["model_inputs"], 1)
+        self.assertEqual(summary["comparison"]["cases"][0]["shared_inputs"], 1)
+        self.assertEqual(summary["comparison"]["cases"][0]["changed_measurements"], 0)
+        self.assertNotIn("github-actions:", metrics.stdout)
+        self.assertNotIn("observations", metrics.stdout)
+        self.assertEqual(self.run_cli("metrics", "--pair", pairs[1], pairs[5]).returncode, 2)
+
         for bad_pair in ((pairs[1], pairs[5]), (pairs[2], pairs[1]), (pairs[1], pairs[1])):
             self.assertEqual(self.run_cli("evaluate", "--pair", *bad_pair).returncode, 2)
         self.assertEqual(self.run_cli("evaluate", *pairs, *pairs[:3]).returncode, 2)
@@ -722,6 +754,13 @@ api_key_env = "OTHER_FIXTURE_KEY"
         create_case(profile)
         registry = json.loads((profile / "registry.json").read_text())
         registry["changed_variable"] = "execution_profile"
+        # Only one of the two inputs changes when the other profile is selected.
+        candidate = profile / "candidate.c"
+        candidate.write_bytes((profile / "baseline.c").read_bytes())
+        registry["revisions"]["candidate"]["sha256"] = sha256(candidate.read_bytes()).hexdigest()
+        alternate_case = json.loads((profile / "case.json").read_text())
+        alternate_case["samples"][0]["expected"]["candidate"] = 7
+        (profile / "case.json").write_text(json.dumps(alternate_case))
         (profile / "registry.json").write_text(json.dumps(registry))
         fixed = self.ingest_github("--fixed-rule", "--alternatives", catalog)
         self.assertEqual(fixed.returncode, 0, fixed.stderr)
@@ -747,6 +786,12 @@ api_key_env = "OTHER_FIXTURE_KEY"
         self.assertEqual(case["model"]["action"], "compare_profile")
         self.assertEqual(case["model"]["models"][0]["provider"], "fixture")
         self.assertEqual(case["fixed"]["action"], "compare_revisions")
+        dashboard = self.run_cli("metrics", "--pair", json.loads(fixed.stdout)["job"],
+                                 json.loads(model.stdout)["job"], "--format", "html")
+        self.assertEqual(dashboard.returncode, 0, dashboard.stderr)
+        self.assertIn("1 of 1 model comparisons changed the action", dashboard.stdout)
+        self.assertIn("compare_profile", dashboard.stdout)
+        self.assertIn('data-label="Changed / shared">1 / 2</td>', dashboard.stdout)
 
     def test_provider_failures_stop_retries_and_skip_new_jobs_without_spending_calls(self):
         (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
@@ -776,6 +821,14 @@ api_key_env = "OTHER_FIXTURE_KEY"
         self.assertEqual(report["outcome"], "matched")
         self.assertIn("Skipped locally", (bundle / "report.html").read_text())
         self.assertNotIn(api[1], json.dumps(report))
+        snapshot = json.loads(self.run_cli("metrics", "--jobs", self.jobs).stdout)
+        self.assertEqual(snapshot["jobs"]["degraded"], 2)
+        self.assertEqual(snapshot["jobs"]["blocked"], {"circuit_open": 1})
+        self.assertEqual(snapshot["requests"]["circuit_opens"], 1)
+        self.assertEqual(snapshot["requests"]["calls"], 3)
+        self.assertEqual(snapshot["requests"]["retries"], 2)
+        self.assertEqual(snapshot["requests"]["skipped"], 1)
+        self.assertEqual(snapshot["requests"]["backoff_seconds"], usage["backoff_seconds"])
 
     def test_provider_retry_after_applies_to_other_jobs_and_allows_another_model(self):
         (self.directory / "ci.log").write_text(SYNTHETIC_FAILURE_LOG)
